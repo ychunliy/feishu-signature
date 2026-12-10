@@ -5,7 +5,7 @@
  * 端点:
  *   POST /                              - 创建签名会话
  *   GET  /:sessionId                     - 获取会话基本信息
- *   POST /:sessionId/verify-phone        - 手机号身份验证 (免费方案)
+ *   POST /:sessionId/verify-phone        - 完整手机号匹配
  *   GET  /:sessionId/records/:recordId    - 获取记录签字页面数据
  *   GET  /:sessionId/status               - 获取会话签字状态概览
  */
@@ -23,9 +23,15 @@ import {
   markRecordViewed,
   type SessionRow,
 } from '../db';
+import db from '../db';
+import { authorizeSigner, requireSigner } from '../services/auth';
+import { resolveParticipants, resolveTableParticipants, resolveManualParticipants, resolveRowParticipants } from '../services/participants';
+import { maskPhone, pendingPredecessor } from '../services/workflow';
+import type { SignMode } from '../../../../shared/types';
 import { generateQRCode } from '../services/qrcode';
-import { getRecord } from '../services/bitable';
+import { getRecord, RecordReadError } from '../services/bitable';
 import { getTenantAccessToken } from '../services/feishu-token';
+import { PUBLIC_URL as BASE_URL } from '../services/public-url';
 import type {
   CreateSessionRequest,
   CreateSessionResponse,
@@ -36,12 +42,10 @@ import type {
   Signer,
   SignerStatus,
   VerifyPhoneResponse,
-  WritebackConfig,
   ApiResponse,
 } from '../../../../shared/types';
 
 const router = Router();
-const BASE_URL = process.env.BASE_URL || 'http://localhost:3001';
 
 // ==================== 辅助函数 ====================
 
@@ -107,113 +111,107 @@ function transformRecordData(
  * 请求体: CreateSessionRequest
  * 响应:   CreateSessionResponse
  *
- * 会签模式 (signMode=multi):
- *   为每个 recordId × 每个 signer 创建独立的签字记录
+ * 逐行签字 (participantMode=rows): 会签和逐级模式每行仅创建其所属签字人的记录。
+ * 兼容旧版共同签署: 为每个 recordId × 每个 signer 创建签字记录。
  * 单签模式 (signMode=single):
  *   为每个 recordId 创建一条签字记录
  */
+router.post('/participants', async (req, res) => {
+  try {
+    const { appToken, tableId, recordIds, personField, signerFields, participantMode, rowSignerFields } = req.body;
+    const signers = participantMode === 'rows'
+      ? await resolveRowParticipants(appToken, tableId, recordIds, rowSignerFields)
+      : signerFields !== undefined || !personField
+      ? await resolveTableParticipants(appToken, tableId, recordIds, signerFields)
+      : await resolveParticipants(appToken, tableId, recordIds, personField);
+    sendSuccess(res, signers.map(s => ({ id: s.id, userId: s.userId, name: s.name, maskedPhone: maskPhone(s.phone || '') })));
+  } catch (err) { sendError(res, err instanceof Error ? err.message : '获取签字人失败'); }
+});
+
 router.post('/', async (req: Request, res: Response) => {
   try {
     const body = req.body as CreateSessionRequest;
-
-    // 参数校验
-    if (!body.appToken) {
-      sendError(res, '缺少 appToken');
-      return;
+    if (!body.appToken || !body.tableId || !Array.isArray(body.recordIds) || !body.recordIds.length) throw new Error('请选择数据表及待签字记录');
+    if (!['single','multi','sequential'].includes(body.signMode)) throw new Error('签字模式无效');
+    if (!body.formName?.trim()) throw new Error('请输入确认单名称');
+    const rowMode = body.participantMode === 'rows';
+    const maxRecords = rowMode ? 1000 : 100;
+    if (body.recordIds.length > maxRecords || body.recordIds.some(id => typeof id !== 'string' || !id)) throw new Error(`每份确认单支持1至${maxRecords}条记录`);
+    if (rowMode && !['multi', 'sequential'].includes(body.signMode)) throw new Error('逐行签字人仅用于多人会签或逐级签字');
+    const verified = body.signMode !== 'single' || body.verifyIdentity;
+    let signers: Signer[];
+    if (body.participantMode !== undefined && !['manual','rows'].includes(body.participantMode)) throw new Error('签字人配置方式无效');
+    if (rowMode) {
+      signers = await resolveRowParticipants(body.appToken, body.tableId, body.recordIds, body.rowSignerFields!);
+      if (body.rowSignerIds !== undefined) {
+        if (!Array.isArray(body.rowSignerIds) || !body.rowSignerIds.length || body.rowSignerIds.length > 1000 || body.rowSignerIds.some(id => typeof id !== 'string' || !id)) throw new Error('请至少勾选一位签字人，最多1000位');
+        const chosen = new Set(body.rowSignerIds);
+        if ([...chosen].some(id => !signers.some(s => s.id === id))) throw new Error('签字人已变更，请重新读取并勾选');
+        signers = signers.filter(s => chosen.has(s.id));
+      }
+    } else if (body.participantMode === 'manual') {
+      signers = resolveManualParticipants(body.signers, body.signMode === 'single', !!verified);
+    } else if (verified) {
+      signers = body.signerFields !== undefined || !body.personField
+        ? await resolveTableParticipants(body.appToken, body.tableId, body.recordIds, body.signerFields!)
+        : await resolveParticipants(body.appToken, body.tableId, body.recordIds, body.personField);
+      const chosen = new Set((body.signers || []).map(s => s.id));
+      if (chosen.size) {
+        if ([...chosen].some(id => !signers.some(s => s.id === id))) throw new Error('签字人已变更，请重新读取');
+        signers = signers.filter(s => chosen.has(s.id));
+      }
+      if (!signers.length || (body.signMode === 'single' && signers.length !== 1)) throw new Error('单人模式请选择一位签字人，多人模式请至少选择一位');
+    } else {
+      signers = [{ id: uuidv4(), name: body.signers?.[0]?.name?.trim() || '签字人' }];
     }
-    if (!body.tableId) {
-      sendError(res, '缺少 tableId');
-      return;
-    }
-    if (!body.recordIds || body.recordIds.length === 0) {
-      sendError(res, '缺少 recordIds');
-      return;
-    }
-
     const sessionId = uuidv4();
     const now = new Date();
-    const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000); // 7 天有效期
-
-    // 提取回写配置
-    const writebackConfig: Partial<WritebackConfig> = body.writebackConfig || {};
-
-    // 存储会话
-    createSession({
-      id: sessionId,
-      app_token: body.appToken,
-      table_id: body.tableId,
-      table_name: body.tableName || '',
-      form_name: body.formName || '',
-      sign_mode: body.signMode || 'single',
-      verify_identity: body.verifyIdentity ? 1 : 0,
-      fields_config: JSON.stringify(body.fields || []),
-      signers: JSON.stringify(body.signers || []),
-      record_ids: JSON.stringify(body.recordIds),
-      access_token: body.accessToken || null,
-      phone_field: body.phoneField || null,
-      status_field: writebackConfig.statusField || '签字状态',
-      signature_field: writebackConfig.signatureField || '签名图片',
-      created_at: now.toISOString(),
-      expires_at: expiresAt.toISOString(),
-    });
-
-    // 创建签字记录
-    const signers: Signer[] = body.signers || [];
-    const isMulti = (body.signMode || 'single') === 'multi';
-
-    for (const recordId of body.recordIds) {
-      if (isMulti && signers.length > 0) {
-        // 会签模式: 为每个签字人创建独立记录
-        for (const signer of signers) {
-          createSignRecord({
-            id: uuidv4(),
-            session_id: sessionId,
-            record_id: recordId,
-            signer_id: signer.id,
-            status: 'pending',
-            signer_name: signer.name,
-            signer_phone: signer.phone || null,
-            signature_path: null,
-            signed_at: null,
-            created_at: now.toISOString(),
-          });
+    const expiresAt = new Date(now.getTime() + 7 * 86400000);
+    const recordIds = [...new Set(rowMode ? signers.map(s => s.recordId!) : body.recordIds)];
+    // The widget's SDK connection does not prove the backend has table access.
+    // Verify it before persisting a session or presenting a working QR code.
+    let accessToken: string;
+    try { accessToken = await getTenantAccessToken(); }
+    catch (err) {
+      const cause = err instanceof Error ? err.message : '';
+      throw new Error(cause.includes('未配置')
+        ? '后端未配置飞书应用凭证，请配置 packages/server/.env 后重启后端'
+        : '后端获取飞书应用凭证失败，请检查应用配置及电脑到飞书的网络连接');
+    }
+    for (const recordId of rowMode ? [] : recordIds) {
+      try { await getRecord(accessToken, body.appToken, body.tableId, recordId); }
+      catch (err) {
+        const detail = err instanceof RecordReadError ? err.message : '连接飞书失败，请检查后端网络后重试';
+        if (process.env.NODE_ENV === 'development') {
+          // Identifiers only: do not log request bodies, signer names, phones or tokens.
+          console.error('[创建前读取检查]', { appToken: body.appToken, tableId: body.tableId, recordId, detail });
         }
-      } else {
-        // 单签模式: 每条记录一个签字人 (轮询分配或无指定)
-        const signer = signers.length > 0
-          ? signers[body.recordIds.indexOf(recordId) % signers.length]
-          : null;
-
-        createSignRecord({
-          id: uuidv4(),
-          session_id: sessionId,
-          record_id: recordId,
-          signer_id: signer?.id || null,
-          status: 'pending',
-          signer_name: signer?.name || null,
-          signer_phone: signer?.phone || null,
-          signature_path: null,
-          signed_at: null,
-          created_at: now.toISOString(),
-        });
+        throw new Error(`后端无法读取所选记录：${detail}。请核对表格访问权限，或重新打开插件选择记录`);
       }
     }
-
-    // 生成分享 URL (二维码指向身份验证页面, 不含 recordId)
     const shareUrl = `${BASE_URL}/h5/#/v/${sessionId}`;
     const qrCodeUrl = await generateQRCode(shareUrl);
-
-    const response: CreateSessionResponse = {
-      sessionId,
-      qrCodeUrl,
-      shareUrl,
-    };
-
-    sendSuccess(res, response);
-  } catch (err) {
-    console.error('[创建会话] 失败:', err);
-    sendError(res, err instanceof Error ? err.message : '创建会话失败');
-  }
+    // Phone columns are verification secrets; do not publish them as H5 display fields.
+    const phoneFields = new Set(verified ? body.signerFields?.map(pair => pair.phoneField) || [] : []);
+    if (rowMode) phoneFields.add(body.rowSignerFields!.phoneField);
+    const displayFields = (body.fields || []).filter(field => !phoneFields.has(field.name) && !(verified && body.participantMode === 'manual' && (field.type === 13 || /手机|电话/.test(field.name))));
+    db.transaction(() => {
+      createSession({
+        id: sessionId, app_token: body.appToken, table_id: body.tableId, table_name: body.tableName || '',
+        form_name: body.formName.trim(), sign_mode: body.signMode, verify_identity: verified ? 1 : 0,
+        fields_config: JSON.stringify(displayFields), signers: JSON.stringify(signers), record_ids: JSON.stringify(recordIds),
+        access_token: null, phone_field: null, status_field: body.writebackConfig?.statusField || '签字状态',
+        signature_field: body.writebackConfig?.signatureField || '签名图片', created_at: now.toISOString(), expires_at: expiresAt.toISOString(),
+      });
+      for (const signer of signers) for (const recordId of rowMode ? [signer.recordId!] : recordIds) {
+        createSignRecord({
+        id: uuidv4(), session_id: sessionId, record_id: recordId, signer_id: signer.id, status: 'pending',
+        signer_name: signer.name, signer_phone: signer.phone || null, signature_path: null, signed_at: null, created_at: now.toISOString(),
+      });
+      }
+    })();
+    sendSuccess<CreateSessionResponse>(res, { sessionId, qrCodeUrl, shareUrl });
+  } catch (err) { sendError(res, err instanceof Error ? err.message : '创建会话失败'); }
 });
 
 /**
@@ -229,6 +227,7 @@ router.get('/:sessionId', (req: Request, res: Response) => {
       return;
     }
 
+    if (new Date(row.expires_at).getTime() <= Date.now()) throw new Error('会话已过期');
     const session = parseSessionRow(row);
 
     sendSuccess(res, {
@@ -239,8 +238,12 @@ router.get('/:sessionId', (req: Request, res: Response) => {
       verifyIdentity: session.verify_identity,
       fields: session.fields_config,
       recordIds: session.record_ids,
-      signers: session.signers,
-      phoneField: session.phone_field || undefined,
+      signers: session.signers.map(s => {
+        const records = getSignRecordsBySigner(session.id, s.id);
+        const previous = pendingPredecessor(session.sign_mode as SignMode, session.signers, getSignRecordsBySession(session.id), s.id);
+        const isSigned = records.length > 0 && records.every(r => r.status === 'signed');
+        return { id: s.id, name: s.name, maskedPhone: maskPhone(s.phone || ''), isSigned, canSign: !isSigned && !previous, waitingFor: previous?.name };
+      }),
       createdAt: session.created_at,
       expiresAt: session.expires_at,
     });
@@ -250,169 +253,40 @@ router.get('/:sessionId', (req: Request, res: Response) => {
 });
 
 /**
- * POST /:sessionId/verify-phone - 手机号身份验证 (免费方案)
+ * POST /:sessionId/verify-phone - 完整手机号匹配
  *
- * 通过手机号匹配表格中的签字人, 无需发送短信验证码
+ * 与创建确认单时保存的预留完整手机号核对，不发送短信
  *
- * 请求体: { phone: string }
+ * 请求体: { signerId: string, phone: string }
  * 响应:   VerifyPhoneResponse
  */
-router.post('/:sessionId/verify-phone', async (req: Request, res: Response) => {
+router.post('/:sessionId/verify-phone', (req, res) => {
   try {
-    const { sessionId } = req.params;
-    const { phone: rawPhone } = req.body as { phone: string };
-    const phone = String(rawPhone || '').trim();
+    const row = getSession(req.params.sessionId);
+    if (!row || new Date(row.expires_at).getTime() <= Date.now()) throw new Error('会话不存在或已过期');
+    const signers = JSON.parse(row.signers) as Signer[];
+    const signer = row.verify_identity ? signers.find(s => s.id === req.body.signerId) : signers[0];
+    if (!signer) throw new Error('请选择签字人');
+    const previous = pendingPredecessor(row.sign_mode as SignMode, signers, getSignRecordsBySession(row.id), signer.id);
+    if (previous) throw new Error(`请等待${previous.name}完成签字`);
+    const authToken = row.verify_identity ? authorizeSigner(row, signer, req.body.phone, req.ip || 'unknown') : undefined;
+    sendSuccess<VerifyPhoneResponse>(res, {
+      verified: true, authToken, formName: row.form_name, signMode: row.sign_mode as SignMode,
+      signer: { signerId: signer.id, name: signer.name, phone: signer.phone ? maskPhone(signer.phone) : '', records: getSignRecordsBySigner(row.id, signer.id).map(r => ({
+        recordId: r.record_id, isSigned: r.status === 'signed', signedAt: r.signed_at || undefined,
+      })) },
+    });
+  } catch (err) { sendError(res, err instanceof Error ? err.message : '验证失败'); }
+});
 
-    const row = getSession(sessionId);
-    if (!row) {
-      sendError(res, '会话不存在');
-      return;
-    }
-
-    // 检查会话是否过期
-    if (new Date(row.expires_at) < new Date()) {
-      sendError(res, '会话已过期');
-      return;
-    }
-
-    // 验证信息格式校验：非空即可（所选字段可能是手机号以外的内容）
-    if (!phone) {
-      sendError(res, '请输入验证信息');
-      return;
-    }
-
-    const session = parseSessionRow(row);
-    const signers = session.signers;
-
-    // 方式1: 匹配 signers 列表中预配置的手机号
-    let matchedSigner: Signer | undefined;
-    for (const s of signers) {
-      if (s.phone && s.phone === phone) {
-        matchedSigner = s;
-        break;
-      }
-    }
-
-    // 方式2: 如果未在 signers 中匹配到, 且配置了 phone_field,
-    // 从飞书表格记录中按手机号字段查找对应签字人
-    if (!matchedSigner && session.phone_field) {
-      // 自动获取飞书 access_token
-      let accessToken: string;
-      try {
-        accessToken = await getTenantAccessToken();
-      } catch (err) {
-        console.error('[验证手机号] 获取飞书token失败:', err);
-        accessToken = '';
-      }
-
-      if (accessToken) {
-        // 从飞书获取所有记录, 查找手机号匹配的记录
-        for (const recordId of session.record_ids) {
-          try {
-            const rawData = await getRecord(
-              accessToken,
-              session.app_token,
-              session.table_id,
-              recordId
-            );
-
-          // 获取手机号字段的值
-          const phoneValue = rawData[session.phone_field];
-          const phoneStr = typeof phoneValue === 'string'
-            ? phoneValue
-            : typeof phoneValue === 'object' && phoneValue !== null
-              ? String((phoneValue as Record<string, unknown>).text || '')
-              : String(phoneValue || '');
-
-          if (phoneStr === phone) {
-            // 找到匹配的记录, 使用记录中的姓名字段作为签字人
-            const nameField = session.fields_config.find(
-              f => f.name.includes('姓名') || f.name.includes('名字') || f.name.includes('名称')
-            );
-            const nameValue = nameField ? rawData[nameField.name] : null;
-            const nameStr = typeof nameValue === 'string'
-              ? nameValue
-              : typeof nameValue === 'object' && nameValue !== null
-                ? String((nameValue as Record<string, unknown>).text || '')
-                : recordId;
-
-            // 单签模式下会话已为该记录预置签字人, 沿用其信息避免重复创建签字记录
-            const preset = session.sign_mode === 'single'
-              ? getSignRecordsByRecord(sessionId, recordId)[0]
-              : undefined;
-
-            matchedSigner = {
-              id: preset?.signer_id || recordId,
-              name: preset?.signer_name || nameStr || `用户${phone.slice(-4)}`,
-              phone,
-            };
-            break;
-          }
-        } catch (err) {
-          console.error('[验证手机号] 获取飞书记录失败:', err);
-        }
-        }
-      }
-    }
-
-    if (!matchedSigner) {
-      const response: VerifyPhoneResponse = {
-        verified: false,
-        formName: session.form_name,
-        signMode: session.sign_mode as 'single' | 'multi',
-      };
-      sendSuccess(res, response);
-      return;
-    }
-
-    // 获取该签字人的所有签字记录
-    const signerRecords = getSignRecordsBySigner(sessionId, matchedSigner.id);
-
-    // 如果该签字人在 sign_records 中没有记录 (可能是飞书表格匹配的方式),
-    // 则创建临时记录
-    if (signerRecords.length === 0) {
-      // 为该签字人在所有记录上创建 pending 状态
-      const now = new Date().toISOString();
-      for (const recordId of session.record_ids) {
-        createSignRecord({
-          id: uuidv4(),
-          session_id: sessionId,
-          record_id: recordId,
-          signer_id: matchedSigner.id,
-          status: 'pending',
-          signer_name: matchedSigner.name,
-          signer_phone: phone,
-          signature_path: null,
-          signed_at: null,
-          created_at: now,
-        });
-      }
-    }
-
-    // 重新获取签字记录
-    const updatedRecords = getSignRecordsBySigner(sessionId, matchedSigner.id);
-
-    const response: VerifyPhoneResponse = {
-      verified: true,
-      signer: {
-        signerId: matchedSigner.id,
-        name: matchedSigner.name,
-        phone,
-        records: updatedRecords.map(r => ({
-          recordId: r.record_id,
-          isSigned: r.status === 'signed',
-          signedAt: r.signed_at || undefined,
-        })),
-      },
-      formName: session.form_name,
-      signMode: session.sign_mode as 'single' | 'multi',
-    };
-
-    sendSuccess(res, response);
-  } catch (err) {
-    console.error('[验证手机号] 失败:', err);
-    sendError(res, err instanceof Error ? err.message : '验证失败');
-  }
+router.get('/:sessionId/my-records', (req, res) => {
+  try {
+    const row = getSession(req.params.sessionId);
+    if (!row || new Date(row.expires_at).getTime() <= Date.now()) throw new Error('会话不存在或已过期');
+    const signerId = String(req.query.signerId || '');
+    requireSigner(req, row, signerId);
+    sendSuccess(res, getSignRecordsBySigner(row.id, signerId).map(r => ({ recordId: r.record_id, isSigned: r.status === 'signed', signedAt: r.signed_at || undefined })));
+  } catch (err) { sendError(res, err instanceof Error ? err.message : '获取记录失败'); }
 });
 
 /**
@@ -450,6 +324,7 @@ router.get(
 
       const session = parseSessionRow(row);
 
+      requireSigner(req, row, signerId);
       // 获取签字记录 (按 signerId 或取第一条)
       const signRecord = getSignRecord(sessionId, recordId, signerId);
 
@@ -474,7 +349,7 @@ router.get(
         recordData = transformRecordData(rawData, session.fields_config);
       } catch (err) {
         console.error('[获取飞书记录] 失败:', err);
-        // 继续返回空数据, 不阻断流程
+        throw new Error('无法读取飞书记录，请联系管理员检查应用配置和表格权限');
       }
 
       // 当前签字人
@@ -482,7 +357,7 @@ router.get(
         ? {
             id: signRecord.signer_id || recordId,
             name: signRecord.signer_name,
-            phone: signRecord.signer_phone || undefined,
+            maskedPhone: maskPhone(signRecord.signer_phone || ''),
           }
         : undefined;
 
@@ -496,9 +371,9 @@ router.get(
 
       // 会签模式: 获取该记录的所有签字人状态
       let allSigners: SignerStatus[] | undefined;
-      if (session.sign_mode === 'multi') {
+      if (session.sign_mode !== 'single') {
         const allRecords = getSignRecordsByRecord(sessionId, recordId);
-        allSigners = allRecords.map(r => ({
+        allSigners = allRecords.sort((a,b) => session.signers.findIndex(s => s.id === a.signer_id) - session.signers.findIndex(s => s.id === b.signer_id)).map(r => ({
           signerId: r.signer_id || '',
           name: r.signer_name || '',
           isSigned: r.status === 'signed',
@@ -512,7 +387,7 @@ router.get(
       const detail: SessionDetail & { signatureUrl?: string } = {
         sessionId,
         formName: session.form_name,
-        signMode: session.sign_mode as 'single' | 'multi',
+        signMode: session.sign_mode as SignMode,
         verifyIdentity: session.verify_identity,
         fields: session.fields_config,
         recordData,
@@ -522,6 +397,8 @@ router.get(
         signedAt: signRecord.signed_at || undefined,
         allSigners,
         signatureUrl,
+        canSign: !pendingPredecessor(session.sign_mode as SignMode, session.signers, getSignRecordsBySession(sessionId), signRecord.signer_id || ''),
+        waitingFor: pendingPredecessor(session.sign_mode as SignMode, session.signers, getSignRecordsBySession(sessionId), signRecord.signer_id || '')?.name,
       };
 
       sendSuccess(res, detail);
@@ -553,7 +430,7 @@ router.get('/:sessionId/status', (req: Request, res: Response) => {
     const signRecords = getSignRecordsBySession(sessionId);
 
     // 会签模式: 每条记录可能有多个签字人
-    if (session.sign_mode === 'multi') {
+    if (session.sign_mode !== 'single') {
       // 按 recordId 分组
       const recordMap = new Map<string, SignerStatus[]>();
       for (const r of signRecords) {
@@ -564,6 +441,8 @@ router.get('/:sessionId/status', (req: Request, res: Response) => {
           signerId: r.signer_id || '',
           name: r.signer_name || '',
           isSigned: r.status === 'signed',
+          canSign: r.status !== 'signed' && !pendingPredecessor(session.sign_mode as SignMode, session.signers, signRecords, r.signer_id || ''),
+          waitingFor: pendingPredecessor(session.sign_mode as SignMode, session.signers, signRecords, r.signer_id || '')?.name,
           signedAt: r.signed_at || undefined,
           signatureUrl: r.signature_path
             ? `${BASE_URL}/uploads/${path.basename(r.signature_path)}`
@@ -572,7 +451,7 @@ router.get('/:sessionId/status', (req: Request, res: Response) => {
       }
 
       const records: RecordSignStatus[] = session.record_ids.map(recordId => {
-        const signers = recordMap.get(recordId) || [];
+        const signers = (recordMap.get(recordId) || []).sort((a,b) => session.signers.findIndex(s => s.id === a.signerId) - session.signers.findIndex(s => s.id === b.signerId));
         const allSigned = signers.length > 0 && signers.every(s => s.isSigned);
         const anySigned = signers.some(s => s.isSigned);
         return {

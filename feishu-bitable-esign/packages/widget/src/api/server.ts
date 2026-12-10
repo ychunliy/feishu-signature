@@ -70,3 +70,7 @@ export function getSessionStatus(
 ): Promise<SessionStatus> {
   return request<SessionStatus>(`/api/sessions/${sessionId}/status`)
 }
+
+export function resolveSigners(data: {appToken:string;tableId:string;recordIds:string[];signerFields?:import('@shared/types').SignerFieldPair[];participantMode?:'rows';rowSignerFields?:import('@shared/types').SignerFieldPair}): Promise<import('@shared/types').Signer[]> {
+  return request('/api/sessions/participants', {method:'POST',body:JSON.stringify(data)})
+}

@@ -3,13 +3,23 @@
  */
 
 /** 签字模式 */
-export type SignMode = 'single' | 'multi'
+export type SignMode = 'single' | 'multi' | 'sequential'
 
 /** 签字人配置 */
 export interface Signer {
   id: string
   name: string
   phone?: string
+  userId?: string
+  maskedPhone?: string
+  /** 逐行签字中服务器核实的所属记录；不接受客户端指定归属 */
+  recordId?: string
+}
+
+/** 同一条记录中一位签字人的姓名列和预留手机号列 */
+export interface SignerFieldPair {
+  nameField: string
+  phoneField: string
 }
 
 /** 字段配置 */
@@ -45,16 +55,38 @@ export interface CreateSessionRequest {
   signMode: SignMode
   /** 是否验证身份 */
   verifyIdentity: boolean
-  /** 签字人列表 (多人模式) */
+  /** 手动预留的签字人；逐行模式由后端从表格重新读取 */
   signers: Signer[]
   /** 记录 ID 列表 */
   recordIds: string[]
-  /** 飞书开放平台 access_token (用于回写) */
-  accessToken?: string
-  /** 手机号字段名 (用于身份验证时匹配) */
+  /** manual 为手动名单；rows 为每行独立签字人 */
+  participantMode?: 'manual' | 'rows'
+  /** 逐行签字共用的姓名、手机号列 */
+  rowSignerFields?: SignerFieldPair
+  /** 逐行模式勾选的签字人 ID；省略时兼容旧版全选，空数组不允许创建 */
+  rowSignerIds?: string[]
+  /** 表格预留的签字人字段，每对字段对应一位签字人 */
+  signerFields?: SignerFieldPair[]
+  /** 兼容旧版通讯录签字人配置 */
+  personField?: string
+  /** 兼容旧版创建请求 */
   phoneField?: string
   /** 回写配置 */
   writebackConfig?: WritebackConfig
+}
+
+/** 会话基本信息 (Server -> H5 验证页) */
+export interface SessionInfo {
+  sessionId: string
+  formName: string
+  tableName: string
+  signMode: SignMode
+  verifyIdentity: boolean
+  fields: FieldConfig[]
+  recordIds: string[]
+  signers: (Signer & { isSigned?: boolean; canSign?: boolean; waitingFor?: string })[]
+  createdAt: string
+  expiresAt: string
 }
 
 /** 创建签名会话响应 (Server -> Widget) */
@@ -68,6 +100,7 @@ export interface CreateSessionResponse {
 export interface VerifiedSigner {
   signerId: string
   name: string
+  /** 仅返回脱敏手机号，免验证模式为空 */
   phone: string
   /** 该签字人需要签的记录列表 */
   records: SignerRecordItem[]
@@ -77,16 +110,20 @@ export interface VerifiedSigner {
 export interface SignerRecordItem {
   recordId: string
   isSigned: boolean
+  canSign?: boolean
+  waitingFor?: string
   signedAt?: string
 }
 
 /** 手机号验证请求 (H5 -> Server) */
 export interface VerifyPhoneRequest {
+  signerId: string
   phone: string
 }
 
 /** 手机号验证响应 (Server -> H5) */
 export interface VerifyPhoneResponse {
+  authToken?: string
   verified: boolean
   signer?: VerifiedSigner
   /** 会话基本信息 */
@@ -107,6 +144,8 @@ export interface SessionDetail {
   recordId: string
   /** 当前签字人信息 */
   currentSigner?: Signer
+  canSign?: boolean
+  waitingFor?: string
   /** 是否已签字 */
   isSigned: boolean
   /** 签字时间 */
@@ -120,6 +159,8 @@ export interface SignerStatus {
   signerId: string
   name: string
   isSigned: boolean
+  canSign?: boolean
+  waitingFor?: string
   signedAt?: string
   signatureUrl?: string
 }
@@ -129,17 +170,17 @@ export interface SubmitSignatureRequest {
   recordId: string
   /** 签名图片 base64 */
   signatureData: string
-  /** 签字人手机号 (身份验证时) */
-  signerPhone?: string
   /** 签字人 ID */
   signerId?: string
   /** 签字人姓名 */
   signerName: string
+  authToken?: string
 }
 
 /** 提交签名响应 (Server -> H5) */
 export interface SubmitSignatureResponse {
   success: boolean
+  writebackSuccess?: boolean
   message: string
   /** 签名回执 URL */
   receiptUrl?: string

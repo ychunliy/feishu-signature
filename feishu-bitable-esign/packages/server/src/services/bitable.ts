@@ -21,6 +21,13 @@ interface FeishuRecord {
   fields: Record<string, unknown>;
 }
 
+/** Only safe diagnostics are sent to the browser; never return Feishu response bodies. */
+export class RecordReadError extends Error {
+  constructor(public readonly feishuCode?: number, public readonly httpStatus?: number) {
+    super(`飞书记录读取失败${feishuCode !== undefined ? `（错误码 ${feishuCode}）` : ''}${httpStatus ? `，HTTP ${httpStatus}` : ''}`);
+  }
+}
+
 /**
  * 获取单条记录
  * @param accessToken 飞书 access_token
@@ -46,14 +53,14 @@ export async function getRecord(
   });
 
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`获取记录失败: HTTP ${res.status} ${text}`);
+    const result = await res.json().catch(() => ({})) as { code?: number };
+    throw new RecordReadError(result.code, res.status);
   }
 
   const json = (await res.json()) as FeishuResponse<{ record: FeishuRecord }>;
 
   if (json.code !== 0) {
-    throw new Error(`获取记录失败: ${json.msg}`);
+    throw new RecordReadError(json.code);
   }
 
   return json.data?.record?.fields ?? {};
@@ -155,9 +162,11 @@ export async function uploadFile(
 
   const fileToken = uploadJson.data.file_token;
 
-  // ---- Step 2: 将 file_token 回写到 Bitable 记录 ----
+  // 保留之前签字人的附件；调用方按记录串行执行，避免并发覆盖。
+  const existing = (await getRecord(accessToken, appToken, tableId, recordId))[fieldName];
+  const files = Array.isArray(existing) ? existing.filter(f => f && typeof f.file_token === 'string').map(f => ({ file_token: f.file_token })) : [];
   await updateRecord(accessToken, appToken, tableId, recordId, {
-    [fieldName]: [{ file_token: fileToken }],
+    [fieldName]: [...files, { file_token: fileToken }],
   });
 
   return fileToken;

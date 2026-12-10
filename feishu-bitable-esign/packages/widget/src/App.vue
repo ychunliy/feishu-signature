@@ -3,9 +3,22 @@
     <!-- ========== 顶部标题栏 ========== -->
     <header class="app-header">
       <div class="header-left">
+        <div class="brand-mark">
+          <svg viewBox="0 0 24 24" width="19" height="19">
+            <path
+              d="M4 16.8c2.6 0 4.1-1 5.3-2.7 1-1.4 1.6-3.2 2.6-4.4.9-1.1 1.9-1.6 2.7-1 1 .7.4 2.2-.7 3.3-1.6 1.6-3.6 2.6-5.3 4.2"
+              fill="none"
+              stroke="#fff"
+              stroke-width="1.7"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+            <path d="M14.6 15.6h5.2" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" />
+          </svg>
+        </div>
         <div class="header-titles">
           <h1 class="app-title">签字确认</h1>
-          <p class="app-subtitle">对多维表中数据进行签字确认</p>
+          <p class="app-subtitle">{{ isLocalDebug ? '本地调试 · 对多维表中数据进行签字确认' : '对多维表中数据进行签字确认' }}</p>
         </div>
       </div>
       <div class="header-right">
@@ -34,10 +47,17 @@
 
     <!-- ========== 主内容区域 ========== -->
     <main class="app-content">
+      <p v-if="!initializing && !isBitableAvailable()" class="preview-notice" role="status">界面预览：以下为示例数据，不能创建真实确认单。请从飞书表格打开本地调试插件。</p>
       <!-- 加载中 -->
       <div v-if="initializing" class="state-page">
         <div class="spinner"></div>
         <p class="state-text">正在连接多维表格...</p>
+      </div>
+
+      <div v-else-if="connectionError" class="state-page" role="alert">
+        <p class="state-text">无法读取当前飞书表格</p>
+        <p class="connection-error">{{ connectionError }}</p>
+        <button class="btn btn-primary" @click="initBitable">重新连接</button>
       </div>
 
       <!-- Step 1: 字段选择 -->
@@ -59,11 +79,20 @@
         v-model:sign-mode="signMode"
         v-model:verify-identity="verifyIdentity"
         v-model:signers="signers"
-        v-model:phone-field="phoneField"
         v-model:status-field="statusField"
         v-model:signature-field="signatureField"
+        v-model:selected-record-id="selectedRecordId"
         :available-fields="availableFieldsForConfig"
+        :record-options="recordOptions"
+        v-model:row-name-field="rowNameField"
+        v-model:row-phone-field="rowPhoneField"
+        :row-signers="rowSigners"
+        v-model:row-signer-ids="selectedRowSignerIds"
+        :row-loading="rowLoading"
+        :row-error="rowError"
+        @reload-rows="loadRowSigners"
       />
+
 
       <!-- Step 3: 二维码结果 -->
       <QrResult
@@ -71,13 +100,16 @@
         :qr-code-url="qrCodeUrl"
         :share-url="shareUrl"
         :form-name="displayFormName"
+        :verify-identity="verifyIdentity"
+        :sign-mode="signMode"
         @copy-link="onCopyLink"
         @download-qr="onDownloadQr"
       />
+      <p v-if="currentStep === 2 && createError" class="create-error" role="alert">{{ createError }}</p>
     </main>
 
     <!-- ========== 底部按钮栏 ========== -->
-    <footer class="app-footer">
+    <footer v-if="!initializing && !connectionError" class="app-footer">
       <!-- Step 1 -->
       <template v-if="currentStep === 1">
         <button class="btn btn-secondary" @click="handlePreview">
@@ -125,7 +157,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import StepIndicator from './components/StepIndicator.vue'
 import FieldSelector from './components/FieldSelector.vue'
 import FormConfig from './components/FormConfig.vue'
@@ -137,16 +169,18 @@ import {
   getTableList,
   getTableMetaList,
   getFieldMetaList,
-  getRecordIdList,
   checkEditable,
 } from './api/bitable'
-import { createSession } from './api/server'
+import { createSession, resolveSigners } from './api/server'
 import type { Signer, SignMode, FieldConfig } from '@shared/types'
 
 // ========== 步骤控制 ==========
 const currentStep = ref(1)
 const initializing = ref(true)
 const creating = ref(false)
+const createError = ref('')
+const isLocalDebug = import.meta.env.DEV
+const connectionError = ref('')
 
 // ========== 连接状态 ==========
 const connectionStatus = ref<'connected' | 'readonly' | 'disconnected'>(
@@ -159,7 +193,7 @@ const statusText = computed(() => {
     case 'readonly':
       return '只读'
     default:
-      return '未连接'
+      return isBitableAvailable() ? '未连接' : '界面预览'
   }
 })
 
@@ -168,7 +202,11 @@ const tables = ref<{ tableId: string; name: string }[]>([])
 const currentTableId = ref('')
 const appToken = ref('')  // Bitable 应用的 appToken (即 baseId)
 const fields = ref<IFieldMeta[]>([])
-const recordIds = ref<string[]>([])
+/** 单人签字的目标记录 */
+const recordOptions = ref<{ recordId: string; label: string; phone: string }[]>([])
+/** 当前选中的共同签字记录 */
+const selectedRecordId = ref('')
+const recordIds = computed(() => selectedRecordId.value ? [selectedRecordId.value] : [])
 
 // ========== Step 1 状态 ==========
 const selectedFieldIds = ref<string[]>([])
@@ -179,12 +217,53 @@ const hideZero = ref(false)
 const formName = ref('')
 const signMode = ref<SignMode>('single')
 const verifyIdentity = ref(false)
-const signers = ref<Signer[]>([
-  { id: 'signer_default', name: '', phone: '' },
-])
-const phoneField = ref('')
+const signers = ref<Signer[]>([{ id: 'draft-1', name: '', phone: '' }])
 const statusField = ref('签字状态')
 const signatureField = ref('签名图片')
+const rowNameField = ref('')
+const rowPhoneField = ref('')
+const rowSigners = ref<Signer[]>([])
+const selectedRowSignerIds = ref<string[]>([])
+const rowRecordIds = ref<string[]>([])
+const rowLoading = ref(false)
+const rowError = ref('')
+let rowReadVersion = 0
+
+watch(fields, list => {
+  rowNameField.value = list.find(f => /^(姓名|客户名称|名称)$/.test(f.name) && [1,3].includes(f.type))?.name || ''
+  rowPhoneField.value = list.find(f => /^(手机号码|手机号|联系电话|电话)$/.test(f.name) && [1,13].includes(f.type))?.name || ''
+})
+watch([signMode, rowNameField, rowPhoneField, currentTableId], () => { void loadRowSigners() })
+
+async function loadRowSigners(): Promise<void> {
+  const version = ++rowReadVersion
+  rowSigners.value = []
+  selectedRowSignerIds.value = []
+  rowRecordIds.value = []
+  rowError.value = ''
+  rowLoading.value = false
+  if (signMode.value === 'single') return
+  if (!rowNameField.value || !rowPhoneField.value) { rowError.value = '请选择姓名列和手机号列'; return }
+  if (!isBitableAvailable()) {
+    rowSigners.value = recordOptions.value.map(r => ({ id: r.recordId, name: r.label, maskedPhone: r.phone.slice(0,3) + '****' + r.phone.slice(-4) }))
+    selectedRowSignerIds.value = rowSigners.value.map(s => s.id)
+    return
+  }
+  rowLoading.value = true
+  try {
+    const table = (await getTableList()).find(t => t.tableId === currentTableId.value)
+    if (!table) throw new Error('找不到当前数据表')
+    const ids = [...new Set(await table.getRecordIdList())]
+    if (!ids.length || ids.length > 1000) throw new Error('逐行签字支持1至1000条记录，请调整表格后重新读取')
+    const signers = await resolveSigners({ appToken: appToken.value, tableId: currentTableId.value, recordIds: ids, participantMode: 'rows', rowSignerFields: {nameField:rowNameField.value,phoneField:rowPhoneField.value} })
+    if (version !== rowReadVersion) return
+    rowSigners.value = signers
+    selectedRowSignerIds.value = signers.map(s => s.id)
+    rowRecordIds.value = ids
+  } catch (e) {
+    if (version === rowReadVersion) rowError.value = e instanceof Error ? e.message : '读取表格名单失败'
+  } finally { if (version === rowReadVersion) rowLoading.value = false }
+}
 
 // ========== Step 3 状态 ==========
 const qrCodeUrl = ref('')
@@ -198,7 +277,6 @@ const displayFormName = computed(
 /** 传递给 FormConfig 的可选字段列表 */
 const availableFieldsForConfig = computed<FieldConfig[]>(() =>
   fields.value
-    .filter((f) => selectedFieldIds.value.includes(f.id))
     .map((f, index) => ({
       id: f.id,
       name: f.name,
@@ -211,8 +289,11 @@ const availableFieldsForConfig = computed<FieldConfig[]>(() =>
 const defaultFormName = computed(() => {
   const tableName =
     tables.value.find((t) => t.tableId === currentTableId.value)?.name || ''
-  return tableName ? `${tableName}签字确认单` : '签字确认单'
+  return tableName || '签字确认单'
 })
+
+// 初次读取和切换数据表时用表名填充，保留在当前表内手动编辑的名称。
+watch(defaultFormName, name => { formName.value = name }, { immediate: true })
 
 // ========== Toast ==========
 const toastVisible = ref(false)
@@ -229,38 +310,65 @@ function showToast(msg: string): void {
 }
 
 // ========== 初始化 ==========
+async function connectStep<T>(label: string, request: () => Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      request(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('飞书未在 15 秒内响应，请刷新表格后重试')), 15000)
+      }),
+    ])
+  } catch (e) {
+    throw new Error(`${label}：${e instanceof Error ? e.message : String(e)}`)
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
 async function initBitable(): Promise<void> {
   initializing.value = true
+  connectionError.value = ''
 
   if (!isBitableAvailable()) {
-    initMockData()
+    if (window.parent === window) {
+      initMockData()
+    } else {
+      connectionError.value = '未收到飞书插件运行信息，请从带 debugPort=8080 的表格页面重新打开本地调试插件。'
+    }
     connectionStatus.value = 'disconnected'
     initializing.value = false
     return
   }
 
   try {
-    const editable = await checkEditable()
-    connectionStatus.value = editable ? 'connected' : 'readonly'
+    const editable = await connectStep('检查表格权限', checkEditable)
 
-    const tableMetaList = await getTableMetaList()
+    const tableMetaList = await connectStep('读取数据表列表', getTableMetaList)
     tables.value = tableMetaList
 
-    const selection = await getSelection()
+    const selection = await connectStep('读取当前数据表', getSelection)
     currentTableId.value = selection.tableId
     appToken.value = selection.baseId  // baseId 即 appToken, 用于后端回写飞书表格
 
-    const fieldMetaList = await getFieldMetaList()
+    const fieldMetaList = await connectStep('读取字段', getFieldMetaList)
     fields.value = fieldMetaList
 
-    const ids = await getRecordIdList()
-    recordIds.value = ids
+    // 加载记录，供单人模式选择签字人；默认选中表格里当前选中的那一行
+    await connectStep('读取表格记录', () => loadRecordOptions(selection.recordId))
 
     // 默认选中所有字段
     selectedFieldIds.value = fieldMetaList.map((f) => f.id)
+    connectionStatus.value = editable ? 'connected' : 'readonly'
   } catch (e) {
-    showToast(e instanceof Error ? e.message : '初始化失败，使用模拟数据')
-    initMockData()
+    connectionError.value = e instanceof Error ? e.message : '连接飞书失败，请刷新表格后重试'
+    tables.value = []
+    fields.value = []
+    selectedFieldIds.value = []
+    recordOptions.value = []
+    selectedRecordId.value = ''
+    currentTableId.value = ''
+    appToken.value = ''
     connectionStatus.value = 'disconnected'
   } finally {
     initializing.value = false
@@ -270,25 +378,31 @@ async function initBitable(): Promise<void> {
 /** 开发模式模拟数据 */
 function initMockData(): void {
   tables.value = [
-    { tableId: 'tbl_mock1', name: '销售订单' },
+    { tableId: 'tbl_mock1', name: '签字测试表（示例）' },
     { tableId: 'tbl_mock2', name: '客户信息' },
     { tableId: 'tbl_mock3', name: '合同台账' },
   ]
   currentTableId.value = 'tbl_mock1'
   loadMockFields('tbl_mock1')
-  recordIds.value = ['rec_001', 'rec_002', 'rec_003', 'rec_004', 'rec_005']
+  recordOptions.value = [
+    { recordId: 'rec_001', label: '张三', phone: '13222222222' },
+    { recordId: 'rec_002', label: '李四', phone: '13233333333' },
+    { recordId: 'rec_003', label: '王五', phone: '13244444444' },
+  ]
+  selectedRecordId.value = 'rec_001'
 }
 
 /** 根据数据表 ID 加载模拟字段 */
 function loadMockFields(tableId: string): void {
   const mockFieldsMap: Record<string, IFieldMeta[]> = {
     tbl_mock1: [
-      { id: 'fld1', name: '订单编号', type: 1, property: {} },
-      { id: 'fld2', name: '客户名称', type: 1, property: {} },
+      { id: 'fld1', name: '姓名', type: 3, property: {} },
+      { id: 'fld2', name: '手机号码', type: 13, property: {} },
       { id: 'fld3', name: '订单金额', type: 2, property: {} },
       { id: 'fld4', name: '下单日期', type: 5, property: {} },
       { id: 'fld5', name: '是否付款', type: 7, property: {} },
-      { id: 'fld6', name: '销售负责人', type: 11, property: {} },
+      { id: 'fld6', name: '签字状态', type: 1, property: {} },
+      { id: 'fld7', name: '签名图片', type: 17, property: {} },
     ],
     tbl_mock2: [
       { id: 'fld_a', name: '客户名称', type: 1, property: {} },
@@ -332,7 +446,67 @@ async function loadTableData(table: ITable): Promise<void> {
   const fieldMetaList = await table.getFieldMetaList()
   fields.value = fieldMetaList
   selectedFieldIds.value = fieldMetaList.map((f) => f.id)
-  recordIds.value = await table.getRecordIdList()
+  // 切换数据表后重新读取记录，默认仍选中表格中当前行
+  const selection = await getSelection()
+  await loadRecordOptions(selection.recordId)
+}
+
+/** 单元格值转纯文本 */
+function cellToText(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'string') return value
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  if (Array.isArray(value)) return value.map(cellToText).join('')
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>
+    if (typeof obj.text === 'string') return obj.text
+    if (typeof obj.name === 'string') return obj.name
+    if (typeof obj.link === 'string') return obj.link
+  }
+  return ''
+}
+
+/** 读取表格记录，生成「姓名 · 手机号」形式的可选项 */
+async function loadRecordOptions(preselectId: string): Promise<void> {
+  try {
+    const tableList = await getTableList()
+    const table = tableList.find((t) => t.tableId === currentTableId.value)
+    if (!table) {
+      recordOptions.value = []
+      selectedRecordId.value = ''
+      return
+    }
+    const ids = await table.getRecordIdList()
+    const records = []
+    const optionIds = [...new Set([...(preselectId && ids.includes(preselectId) ? [preselectId] : []), ...ids.slice(0, 100)])]
+    for (let i = 0; i < optionIds.length; i += 10) records.push(...await Promise.all(optionIds.slice(i, i + 10).map(id => table.getRecord(id))))
+    const nameMeta = fields.value.find(f => /^(姓名|客户名称|合同编号|订单编号|名称)$/.test(f.name)) || fields.value[0]
+    const phoneMeta = fields.value.find(f => /^(手机号码|手机号|联系电话|电话)$/.test(f.name))
+
+    recordOptions.value = records
+      .map((r, index) => {
+        const name = nameMeta ? cellToText(r.fields[nameMeta.id]) : ''
+        const phone = phoneMeta ? cellToText(r.fields[phoneMeta.id]) : ''
+        // 即使没有姓名和手机号，记录仍可用于无需验证的签字。
+        return {
+          recordId: r.recordId,
+          label: name || phone || `记录 ${index + 1}`,
+          phone,
+        }
+      })
+      .filter(
+        (item): item is { recordId: string; label: string; phone: string } =>
+          item !== null
+      )
+
+    const exists = recordOptions.value.some((o) => o.recordId === preselectId)
+    selectedRecordId.value = exists
+      ? preselectId
+      : recordOptions.value[0]?.recordId || ''
+  } catch {
+    recordOptions.value = []
+    selectedRecordId.value = ''
+  }
 }
 
 // ========== 步骤导航 ==========
@@ -355,41 +529,24 @@ function goPrev(): void {
 // ========== 创建确认单 ==========
 async function handleCreate(): Promise<void> {
   if (creating.value) return
+  createError.value = ''
 
-  // 多人模式校验
-  if (signMode.value === 'multi') {
-    const validSigners = signers.value.filter((s) => s.name.trim())
-    if (validSigners.length === 0) {
-      showToast('请至少添加一位签字人')
-      return
-    }
-    if (verifyIdentity.value) {
-      const hasInvalidPhone = validSigners.some(
-        (s) => !s.phone || !/^1\d{10}$/.test(s.phone)
-      )
-      if (hasInvalidPhone) {
-        showToast('验证身份模式下，所有签字人需填写有效手机号')
-        return
-      }
-    }
-  }
-
-  // 身份验证模式下校验手机号字段
-  if (verifyIdentity.value && !phoneField.value) {
-    showToast('请选择手机号字段用于身份验证')
+  // 确认单名称必填
+  if (!formName.value.trim()) {
+    showToast('请输入确认单名称')
     return
   }
 
+  if (!isBitableAvailable()) { showToast('这是界面预览，请在飞书中创建真实确认单'); return }
+  const rows = signMode.value !== 'single'
+  if (rows && (rowLoading.value || rowError.value || !rowSigners.value.length)) { showToast(rowError.value || '请等待表格名单读取完成'); return }
+  if (rows && !selectedRowSignerIds.value.length) { showToast('请至少勾选一位签字人'); return }
+  if (!rows && !recordIds.value.length) { showToast('请选择签字记录'); return }
+  if (!rows && !recordOptions.value.some(r => r.recordId === selectedRecordId.value)) { showToast('所选记录已失效，请重新选择签字记录'); return }
+  if (!rows && (!signers.value.length || signers.value.length > 50)) { showToast('请配置1至50位签字人'); return }
+  if (!rows && verifyIdentity.value && signers.value.some(s => !s.name.trim() || !/^1\d{10}$/.test((s.phone || '').replace(/[\s()-]/g, '').replace(/^\+?86(?=1\d{10}$)/, '')))) { showToast('请填写每位签字人的姓名和完整11位手机号'); return }
+  if (!fields.value.some(f => f.name === statusField.value && [1,3,7].includes(f.type)) || !fields.value.some(f => f.name === signatureField.value && f.type === 17)) { showToast('请选择签字状态列和签名图片附件列'); return }
   creating.value = true
-
-  // 开发模式：模拟创建结果
-  if (!isBitableAvailable()) {
-    setTimeout(() => {
-      mockCreateResult()
-      creating.value = false
-    }, 800)
-    return
-  }
 
   try {
     const tableName =
@@ -410,15 +567,13 @@ async function handleCreate(): Promise<void> {
       tableId: currentTableId.value,
       tableName,
       fields: selectedFields,
-      formName: displayFormName.value,
+      formName: formName.value.trim(),
       signMode: signMode.value,
       verifyIdentity: verifyIdentity.value,
-      signers:
-        signMode.value === 'multi'
-          ? signers.value.filter((s) => s.name.trim())
-          : [],
-      recordIds: recordIds.value,
-      phoneField: phoneField.value || undefined,
+      signers: rows ? [] : signers.value.map(s => ({ id: s.id, name: s.name.trim(), ...(verifyIdentity.value ? { phone: s.phone } : {}) })),
+      participantMode: rows ? 'rows' : 'manual',
+      ...(rows ? { rowSignerFields: { nameField: rowNameField.value, phoneField: rowPhoneField.value }, rowSignerIds: selectedRowSignerIds.value } : {}),
+      recordIds: rows ? rowRecordIds.value : recordIds.value,
       writebackConfig: {
         statusField: statusField.value || '签字状态',
         signatureField: signatureField.value || '签名图片',
@@ -429,56 +584,11 @@ async function handleCreate(): Promise<void> {
     shareUrl.value = response.shareUrl
     currentStep.value = 3
   } catch (e) {
-    showToast(e instanceof Error ? e.message : '创建失败，请重试')
+    createError.value = e instanceof Error ? e.message : '创建失败，请重试'
+    showToast(createError.value)
   } finally {
     creating.value = false
   }
-}
-
-/** 模拟创建结果（开发模式） */
-function mockCreateResult(): void {
-  qrCodeUrl.value = generateMockQrCode()
-  const mockSessionId = `mock_${Date.now()}`
-  shareUrl.value = `${window.location.origin.replace(
-    /:\d+$/,
-    ':5174'
-  )}/?sessionId=${mockSessionId}&recordId=rec_001`
-  currentStep.value = 3
-  showToast('（模拟环境）确认单已创建')
-}
-
-/** 生成模拟二维码 SVG */
-function generateMockQrCode(): string {
-  const size = 25
-  const cell = 8
-  const total = size * cell
-  let rects = ''
-
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const isCorner =
-        (x < 7 && y < 7) ||
-        (x >= size - 7 && y < 7) ||
-        (x < 7 && y >= size - 7)
-
-      if (isCorner) {
-        const cx = x < 7 ? x : x - (size - 7)
-        const cy = y < 7 ? y : y - (size - 7)
-        const isBorder = cx === 0 || cx === 6 || cy === 0 || cy === 6
-        const isInner = cx >= 2 && cx <= 4 && cy >= 2 && cy <= 4
-        if (isBorder || isInner) {
-          rects += `<rect x="${x * cell}" y="${y * cell}" width="${cell}" height="${cell}" fill="#1f2329"/>`
-        }
-      } else {
-        if ((x * 7 + y * 13 + x * y * 3) % 3 === 0) {
-          rects += `<rect x="${x * cell}" y="${y * cell}" width="${cell}" height="${cell}" fill="#1f2329"/>`
-        }
-      }
-    }
-  }
-
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${total}" height="${total}" viewBox="0 0 ${total} ${total}"><rect width="${total}" height="${total}" fill="#fff"/>${rects}</svg>`
-  return `data:image/svg+xml,${encodeURIComponent(svg)}`
 }
 
 // ========== 在线预览 ==========
@@ -526,32 +636,58 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.create-error{padding:12px;border:1px solid #f3b6b1;border-radius:8px;background:#fff1f0;color:#b42318;font-size:13px;line-height:1.7;overflow-wrap:anywhere}
+.preview-notice {padding:12px;background:#fff7e8;color:#8a5200;border:1px solid #f3d299;border-radius:8px;font-size:13px;line-height:1.6;margin-bottom:12px}
 .widget-app {
   display: flex;
   flex-direction: column;
   min-height: 100vh;
-  background: #f5f6f8;
+  background: #f4f6fa;
+  background-image: radial-gradient(
+    560px 260px at 50% -120px,
+    rgba(51, 112, 255, 0.12),
+    transparent 70%
+  );
 }
 
 /* ========== 顶部标题栏 ========== */
 .app-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  padding: 16px 20px;
-  background: #fff;
-  border-bottom: 1px solid #f2f3f5;
+  padding: 16px 18px;
+  background: rgba(255, 255, 255, 0.9);
+  border-bottom: 1px solid #eceef2;
+  backdrop-filter: saturate(180%) blur(12px);
+  -webkit-backdrop-filter: saturate(180%) blur(12px);
 }
 
 .header-left {
+  display: flex;
+  align-items: center;
+  gap: 11px;
   flex: 1;
   min-width: 0;
+}
+
+.brand-mark {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  flex-shrink: 0;
+  background: linear-gradient(135deg, #6f9bff, #3370ff 55%, #2b62e8);
+  box-shadow: 0 6px 14px -6px rgba(51, 112, 255, 0.8),
+    inset 0 1px 0 rgba(255, 255, 255, 0.35);
 }
 
 .header-titles {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
+  min-width: 0;
 }
 
 .app-title {
@@ -559,10 +695,11 @@ onMounted(() => {
   font-weight: 700;
   color: #1f2329;
   line-height: 1.3;
+  letter-spacing: 0.3px;
 }
 
 .app-subtitle {
-  font-size: 13px;
+  font-size: 12px;
   color: #8f959e;
   line-height: 1.4;
 }
@@ -570,7 +707,7 @@ onMounted(() => {
 .header-right {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   flex-shrink: 0;
 }
 
@@ -579,11 +716,12 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 10px;
-  border-radius: 12px;
+  padding: 4px 10px;
+  border-radius: 999px;
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
+  border: 1px solid transparent;
 }
 
 .status-dot {
@@ -595,24 +733,29 @@ onMounted(() => {
 
 .status-connected {
   background: rgba(29, 201, 129, 0.1);
-  color: #1dc981;
+  border-color: rgba(29, 201, 129, 0.22);
+  color: #0fa968;
 }
 
 .status-connected .status-dot {
   background: #1dc981;
+  box-shadow: 0 0 0 3px rgba(29, 201, 129, 0.16);
 }
 
 .status-readonly {
   background: rgba(255, 159, 22, 0.1);
-  color: #ff9f16;
+  border-color: rgba(255, 159, 22, 0.24);
+  color: #d97e00;
 }
 
 .status-readonly .status-dot {
   background: #ff9f16;
+  box-shadow: 0 0 0 3px rgba(255, 159, 22, 0.16);
 }
 
 .status-disconnected {
   background: #f2f3f5;
+  border-color: #e5e6eb;
   color: #8f959e;
 }
 
@@ -627,18 +770,22 @@ onMounted(() => {
   justify-content: center;
   width: 32px;
   height: 32px;
-  border-radius: 8px;
-  transition: background 0.2s;
+  border-radius: 9px;
+  transition: background 0.2s, transform 0.15s;
 }
 
 .close-btn:hover {
   background: #f2f3f5;
 }
 
+.close-btn:active {
+  transform: scale(0.92);
+}
+
 /* ========== 主内容区域 ========== */
 .app-content {
   flex: 1;
-  padding: 16px 20px;
+  padding: 12px 16px 16px;
   overflow-y: auto;
 }
 
@@ -655,7 +802,7 @@ onMounted(() => {
 .spinner {
   width: 36px;
   height: 36px;
-  border: 3px solid #e5e6eb;
+  border: 3px solid #e5e9f2;
   border-top-color: #3370ff;
   border-radius: 50%;
   animation: spin 0.8s linear infinite;
@@ -667,6 +814,15 @@ onMounted(() => {
   }
 }
 
+.connection-error {
+  max-width: 100%;
+  padding: 0 20px;
+  color: #c23b3b;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
 .state-text {
   margin-top: 16px;
   font-size: 14px;
@@ -675,21 +831,27 @@ onMounted(() => {
 
 /* ========== 底部按钮栏 ========== */
 .app-footer {
+  position: sticky;
+  bottom: 0;
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 12px 20px;
+  padding: 12px 16px;
   padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
-  background: #fff;
-  border-top: 1px solid #f2f3f5;
+  background: rgba(255, 255, 255, 0.94);
+  border-top: 1px solid #eceef2;
+  backdrop-filter: saturate(180%) blur(12px);
+  -webkit-backdrop-filter: saturate(180%) blur(12px);
+  box-shadow: 0 -8px 24px -18px rgba(31, 35, 41, 0.5);
 }
 
 .btn {
   flex: 1;
   height: 44px;
-  border-radius: 8px;
+  border-radius: 10px;
   font-size: 15px;
-  font-weight: 500;
+  font-weight: 600;
+  letter-spacing: 0.3px;
   transition: all 0.2s;
   display: flex;
   align-items: center;
@@ -697,12 +859,16 @@ onMounted(() => {
 }
 
 .btn:active:not(:disabled) {
-  transform: scale(0.98);
+  transform: scale(0.985);
 }
 
 .btn-secondary {
-  background: #f0f1f5;
+  background: #f2f3f5;
   color: #4e5969;
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background: #e9ebf0;
 }
 
 .btn-secondary:active:not(:disabled) {
@@ -710,8 +876,14 @@ onMounted(() => {
 }
 
 .btn-primary {
-  background: #3370ff;
+  background: linear-gradient(135deg, #5590ff, #3370ff 55%, #2b62e8);
   color: #fff;
+  box-shadow: 0 8px 18px -10px rgba(51, 112, 255, 0.95);
+}
+
+.btn-primary:hover:not(:disabled) {
+  box-shadow: 0 10px 22px -10px rgba(51, 112, 255, 0.9);
+  filter: brightness(1.03);
 }
 
 .btn-primary:active:not(:disabled) {
@@ -719,8 +891,9 @@ onMounted(() => {
 }
 
 .btn-primary:disabled {
-  background: #c9cdd4;
-  color: #fff;
+  background: #e3e6eb;
+  color: #b8bcc4;
+  box-shadow: none;
   cursor: not-allowed;
 }
 
@@ -730,15 +903,17 @@ onMounted(() => {
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
-  background: rgba(0, 0, 0, 0.75);
+  background: rgba(31, 35, 41, 0.92);
   color: #fff;
-  padding: 12px 24px;
-  border-radius: 10px;
+  padding: 12px 22px;
+  border-radius: 12px;
   font-size: 14px;
+  line-height: 1.5;
   z-index: 10000;
   max-width: 80%;
   text-align: center;
-  line-height: 1.5;
+  box-shadow: 0 16px 36px -12px rgba(31, 35, 41, 0.6);
+  backdrop-filter: blur(6px);
 }
 
 .toast-enter-active,

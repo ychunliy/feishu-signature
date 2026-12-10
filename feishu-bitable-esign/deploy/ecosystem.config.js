@@ -14,6 +14,8 @@
  *   pm2 delete esign  # 删除
  */
 
+const path = require('path');
+
 module.exports = {
   apps: [
     {
@@ -21,7 +23,7 @@ module.exports = {
       // 编译后的入口文件 (tsc 输出到 dist/)
       script: './dist/packages/server/src/index.js',
       // 工作目录: packages/server
-      cwd: './packages/server',
+      cwd: path.resolve(__dirname, '../packages/server'),
       // 实例数 (单机建议 1, SQLite 不支持多进程并发写)
       instances: 1,
       // 自动重启
@@ -36,6 +38,7 @@ module.exports = {
       env: {
         NODE_ENV: 'production',
         PORT: 3001,
+        BASE_URL: 'https://www.geeksdom.com.cn/esign',
       },
       // 日志文件
       error_file: './logs/esign-error.log',

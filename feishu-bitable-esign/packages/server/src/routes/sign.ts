@@ -7,9 +7,15 @@
  */
 import { Router, type Request, type Response } from 'express';
 import path from 'path';
+import { randomUUID } from 'crypto';
+import db from '../db';
+import { requireSigner } from '../services/auth';
+import { pendingPredecessor } from '../services/workflow';
+import type { Signer, SignMode } from '../../../../shared/types';
 import fs from 'fs';
 import {
   getSession,
+  getSignRecordsBySession,
   getSignRecord,
   getSignRecordsBySigner,
   getSignRecordsByRecord,
@@ -17,14 +23,21 @@ import {
 } from '../db';
 import { uploadFile, updateRecord, getFields } from '../services/bitable';
 import { getTenantAccessToken } from '../services/feishu-token';
+import { PUBLIC_URL as BASE_URL } from '../services/public-url';
 import type {
   SubmitSignatureRequest,
   SubmitSignatureResponse,
   ApiResponse,
 } from '../../../../shared/types';
 
+const recordLocks = new Map<string, Promise<void>>();
+async function withRecordLock(key: string, work: () => Promise<void>): Promise<void> {
+  const previous = recordLocks.get(key) || Promise.resolve();
+  const current = previous.catch(() => {}).then(work);
+  recordLocks.set(key, current);
+  try { await current; } finally { if (recordLocks.get(key) === current) recordLocks.delete(key); }
+}
 const router = Router();
-const BASE_URL = process.env.BASE_URL || 'http://localhost:3001';
 const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
 
 // ==================== 辅助函数 ====================
@@ -51,7 +64,7 @@ function sendError(res: Response, message: string, code = 1): void {
  *
  * 流程:
  *   1. 验证 recordId 属于该会话
- *   2. 如果 verifyIdentity=true, 验证 signerPhone 匹配 (手机号匹配, 免费)
+ *   2. 如果 verifyIdentity=true, 验证手机号核对后绑定到会话和签字人的授权凭证
  *   3. 保存签名图片 base64 到文件
  *   4. 通过 bitable service 回写: 签字状态 + 签名图片附件
  *   5. 更新 sign_records 状态为 signed
@@ -114,19 +127,12 @@ router.post('/:sessionId/sign', async (req: Request, res: Response) => {
       return;
     }
 
-    // 身份验证: 如果开启, 验证手机号匹配 (免费方案, 无需短信)
-    const verifyIdentity = !!row.verify_identity;
-    if (verifyIdentity) {
-      if (!body.signerPhone) {
-        sendError(res, '请提供手机号进行身份验证');
-        return;
-      }
-      // 与签字记录中预存的手机号比对
-      if (signRecord.signer_phone && body.signerPhone !== signRecord.signer_phone) {
-        sendError(res, '手机号与签字人不匹配');
-        return;
-      }
-    }
+    requireSigner(req, row, body.signerId);
+    const previous = pendingPredecessor(row.sign_mode as SignMode, JSON.parse(row.signers) as Signer[], getSignRecordsBySession(sessionId), signRecord.signer_id || '');
+    if (previous) throw new Error(`请等待${previous.name}完成签字`);
+    if (!/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(body.signatureData)) throw new Error('签名必须为PNG图片');
+    const image = Buffer.from(body.signatureData.split(',')[1], 'base64');
+    if (image.length > 2 * 1024 * 1024 || image.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') throw new Error('签名图片无效或超过2MB');
 
     // 确保上传目录存在
     if (!fs.existsSync(UPLOADS_DIR)) {
@@ -134,26 +140,24 @@ router.post('/:sessionId/sign', async (req: Request, res: Response) => {
     }
 
     // 保存签名图片 (base64 -> PNG 文件)
-    // 文件名包含 signerId 以区分会签模式中不同签字人的签名
-    const signerSuffix = body.signerId ? `_${body.signerId}` : '';
-    const fileName = `${sessionId}_${body.recordId}${signerSuffix}.png`;
+    const fileName = `${randomUUID()}.png`;
     const filePath = path.join(UPLOADS_DIR, fileName);
-
-    // 移除 data URL 前缀, 解码 base64
-    const base64Data = body.signatureData.replace(
-      /^data:image\/\w+;base64,/,
-      ''
-    );
-    fs.writeFileSync(filePath, Buffer.from(base64Data, 'base64'));
-
-    // 更新签字记录状态为已签
     const signedAt = new Date().toISOString();
-    updateSignRecordStatus(signRecord.id, 'signed', filePath, signedAt);
+    db.transaction(() => {
+      const latest = getSignRecord(sessionId, body.recordId, body.signerId);
+      if (!latest || latest.status === 'signed') throw new Error('该记录已签字，请勿重复提交');
+      const waiting = pendingPredecessor(row.sign_mode as SignMode, JSON.parse(row.signers) as Signer[], getSignRecordsBySession(sessionId), latest.signer_id || '');
+      if (waiting) throw new Error(`请等待${waiting.name}完成签字`);
+      fs.writeFileSync(filePath, image);
+      updateSignRecordStatus(signRecord.id, 'signed', filePath, signedAt);
+    })();
 
     // 回写到飞书 Bitable (自动获取 token)
     const statusField = row.status_field || '签字状态';
     const signatureField = row.signature_field || '签名图片';
 
+    let writebackSuccess = false;
+    await withRecordLock(`${row.app_token}:${row.table_id}:${body.recordId}`, async () => {
     try {
       const accessToken = await getTenantAccessToken();
 
@@ -169,7 +173,8 @@ router.post('/:sessionId/sign', async (req: Request, res: Response) => {
 
       // Step 2: 更新签字状态字段
       let statusValue: unknown = '已签';
-      if (row.sign_mode === 'multi') {
+      const rowSigner = (JSON.parse(row.signers) as Signer[]).find(s => s.id === signRecord.signer_id);
+      if (row.sign_mode !== 'single' && !rowSigner?.recordId) {
         // 会签模式: 检查该记录的所有签字人状态
         const recordSigners = getSignRecordsByRecord(sessionId, body.recordId);
         const allSigned = recordSigners.length > 0 && recordSigners.every(r => r.status === 'signed');
@@ -205,6 +210,7 @@ router.post('/:sessionId/sign', async (req: Request, res: Response) => {
         { [statusField]: statusValue }
       );
 
+      writebackSuccess = true;
       console.log(
         `[回写飞书] 成功: session=${sessionId} record=${body.recordId} status=${statusValue}`
       );
@@ -212,6 +218,8 @@ router.post('/:sessionId/sign', async (req: Request, res: Response) => {
       // 回写失败不阻断流程, 签名已本地保存
       console.error('[回写飞书] 失败:', err);
     }
+
+    });
 
     // 检查是否还有未签的记录
     let hasMoreRecords = false;
@@ -227,7 +235,8 @@ router.post('/:sessionId/sign', async (req: Request, res: Response) => {
 
     const response: SubmitSignatureResponse = {
       success: true,
-      message: '签字成功',
+      message: writebackSuccess ? '签字成功，已同步回飞书表格' : '签名已保存，飞书回写失败，请联系管理员',
+      writebackSuccess,
       receiptUrl,
       hasMoreRecords,
     };

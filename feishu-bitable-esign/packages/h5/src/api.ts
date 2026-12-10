@@ -7,7 +7,10 @@ import type {
   VerifyPhoneResponse,
 } from '@shared/types'
 
-const BASE_URL = import.meta.env.VITE_API_BASE_URL || ''
+// When hosted at /esign/h5/, APIs belong to /esign/api/. This keeps the
+// exported mobile page working with a deployment prefix and without localhost.
+const configuredBase = import.meta.env.VITE_API_BASE_URL?.trim()
+const BASE_URL = (configuredBase || new URL('../', window.location.href).href).replace(/\/+$/, '')
 
 /**
  * 通用请求封装
@@ -19,6 +22,7 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
       ...options,
       headers: {
         'Content-Type': 'application/json',
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
         ...options?.headers,
       },
     })
@@ -47,21 +51,13 @@ export function getSessionInfo(sessionId: string): Promise<SessionInfo> {
   return request<SessionInfo>(`/api/sessions/${sessionId}`)
 }
 
-/**
- * 手机号身份验证 (免费方案)
- * POST /api/sessions/:sessionId/verify-phone
- */
-export function verifyPhone(
-  sessionId: string,
-  phone: string
-): Promise<VerifyPhoneResponse> {
-  return request<VerifyPhoneResponse>(
-    `/api/sessions/${sessionId}/verify-phone`,
-    {
-      method: 'POST',
-      body: JSON.stringify({ phone }),
-    }
-  )
+let authToken = ''
+export function setAuthToken(value: string): void { authToken = value }
+export function verifyPhone(sessionId: string, signerId: string, phone: string): Promise<VerifyPhoneResponse> {
+  return request(`/api/sessions/${sessionId}/verify-phone`, {method:'POST',body:JSON.stringify({signerId,phone})})
+}
+export function getMyRecords(sessionId: string, signerId: string): Promise<import('@shared/types').SignerRecordItem[]> {
+  return request(`/api/sessions/${sessionId}/my-records?signerId=${encodeURIComponent(signerId)}`)
 }
 
 /**

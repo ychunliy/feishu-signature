@@ -1,11 +1,23 @@
-import { bitable } from "@lark-opdev/block-bitable-api";
 import type { ITable, ISelection, IFieldMeta, IRecord } from '../types/bitable'
 
 export function isBitableAvailable(): boolean {
-  return true
+  try {
+    const context = JSON.parse(window.name)
+    return window.parent !== window && !!context?.blockTypeId && !!context?.channel
+  } catch {
+    return false
+  }
+}
+
+let sdk: Promise<typeof import('@lark-opdev/block-bitable-api')> | undefined
+async function getBitable() {
+  if (!isBitableAvailable()) throw new Error('请在飞书多维表格中打开插件以读取真实数据')
+  sdk ??= import('@lark-opdev/block-bitable-api')
+  return (await sdk).bitable
 }
 
 export async function getSelection(): Promise<ISelection> {
+  const bitable = await getBitable()
   const sel = await bitable.base.getSelection()
   return {
     baseId: sel.baseId || '',
@@ -17,11 +29,13 @@ export async function getSelection(): Promise<ISelection> {
 }
 
 export async function getTableMetaList(): Promise<{ tableId: string; name: string }[]> {
+  const bitable = await getBitable()
   const list = await bitable.base.getTableMetaList()
   return list.map(t => ({ tableId: t.id, name: t.name }))
 }
 
 export async function getTableList(): Promise<ITable[]> {
+  const bitable = await getBitable()
   const tables = await bitable.base.getTableList()
   return tables.map(t => ({
     tableId: t.id,
@@ -43,7 +57,9 @@ export async function getTableList(): Promise<ITable[]> {
       return res.records.map(r => ({ recordId: r.recordId, fields: r.fields as Record<string, unknown> }))
     },
     async getRecord(recordId: string) {
-      return await t.getRecordById(recordId)
+      const result = await t.getRecordById(recordId)
+      // SDK returns cell values only; preserve the ID used to request this row.
+      return { recordId, fields: result.fields as Record<string, unknown> }
     },
     async addRecord(params: { fields: Record<string, unknown> }) {
       return await t.addRecord(params as any)
@@ -83,5 +99,6 @@ export async function getRecord(recordId: string): Promise<IRecord> {
 }
 
 export async function checkEditable(): Promise<boolean> {
+  const bitable = await getBitable()
   return await bitable.base.isEditable()
 }

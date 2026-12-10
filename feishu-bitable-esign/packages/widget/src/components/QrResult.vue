@@ -22,6 +22,9 @@
     <p class="desc-text">
       您当前创建的是「{{ verifyIdentityText }}」确认表，请将二维码/链接发给对方进行签字确认
     </p>
+    <p v-if="isComputerOnly" class="local-link-notice" role="alert">
+      此链接使用本机地址，仅供电脑测试。请连接公网签字服务后重新创建，手机才能扫码打开。
+    </p>
 
     <!-- 确认单标题卡片 -->
     <div class="form-title-card">
@@ -80,9 +83,16 @@
       <p class="qr-tip">长按图片扫码签字确认</p>
     </div>
 
+    <div class="share-link-card">
+      <label for="sign-share-link">签字链接</label>
+      <textarea id="sign-share-link" ref="shareLinkInput" :value="shareUrl" readonly rows="2" @click="selectShareLink"></textarea>
+      <a v-if="shareUrl" :href="shareUrl" target="_blank" rel="noopener noreferrer">打开签字页面</a>
+      <p v-if="copyMessage" class="copy-message" role="status">{{ copyMessage }}</p>
+    </div>
+
     <!-- 操作按钮 -->
     <div class="action-buttons">
-      <button class="btn btn-secondary" @click="handleCopyLink">
+      <button class="btn btn-secondary" :disabled="!shareUrl" @click="handleCopyLink">
         <svg viewBox="0 0 24 24" width="16" height="16" class="btn-icon">
           <rect
             x="8"
@@ -128,7 +138,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
+import type { SignMode } from '@shared/types'
 
 const props = defineProps<{
   /** 二维码图片 URL */
@@ -137,6 +148,8 @@ const props = defineProps<{
   shareUrl: string
   /** 确认单名称 */
   formName: string
+  verifyIdentity?: boolean
+  signMode?: SignMode
 }>()
 
 const emit = defineEmits<{
@@ -144,27 +157,50 @@ const emit = defineEmits<{
   (e: 'download-qr', url: string): void
 }>()
 
-const verifyIdentityText = computed(() => '有校验身份')
+const shareLinkInput = ref<HTMLTextAreaElement | null>(null)
+const copyMessage = ref('')
+
+function selectShareLink(): void {
+  shareLinkInput.value?.focus()
+  shareLinkInput.value?.select()
+}
+
+const verifyIdentityText = computed(() => props.signMode === 'sequential' ? '逐级签字 · 手机号核对' : props.signMode === 'multi' ? '多人会签 · 手机号核对' : props.verifyIdentity ? '单人签字 · 手机号核对' : '单人签字 · 无需验证')
+const isComputerOnly = computed(() => {
+  try {
+    const host = new URL(props.shareUrl).hostname
+    return host === 'localhost' || host.endsWith('.localhost') || host === '[::1]' || /^127\./.test(host) || host === '0.0.0.0'
+  } catch { return false }
+})
 
 /** 复制链接 */
 async function handleCopyLink(): Promise<void> {
   const url = props.shareUrl
-  emit('copy-link', url)
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
+  if (!url) return
+  copyMessage.value = ''
+  let copied = false
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
       await navigator.clipboard.writeText(url)
-    } else {
-      const textarea = document.createElement('textarea')
-      textarea.value = url
-      textarea.style.position = 'fixed'
-      textarea.style.opacity = '0'
-      document.body.appendChild(textarea)
-      textarea.select()
-      document.execCommand('copy')
-      document.body.removeChild(textarea)
+      copied = true
+    } catch {
+      // Embedded pages may deny clipboard access; try copying the visible link.
     }
-  } catch {
-    // 复制失败时静默处理，父组件已收到事件
+  }
+  if (!copied) {
+    selectShareLink()
+    try {
+      copied = document.execCommand('copy')
+    } catch {
+      copied = false
+    }
+  }
+  if (copied) {
+    copyMessage.value = '链接已复制，请粘贴到浏览器地址栏打开。'
+    emit('copy-link', url)
+  } else {
+    selectShareLink()
+    copyMessage.value = '自动复制未成功，链接已选中，请按 Ctrl+C（Mac 按 Command+C），或点击「打开签字页面」。'
   }
 }
 
@@ -186,6 +222,22 @@ function handleDownloadQr(): void {
 <style scoped>
 .qr-result {
   padding: 8px 0 16px;
+}
+
+.share-link-card {margin-bottom:16px;padding:16px;background:#fff;border:1px solid #eef0f3;border-radius:12px}
+.share-link-card label {display:block;margin-bottom:8px;font-size:14px;font-weight:600;color:#1f2329}
+.share-link-card textarea {display:block;box-sizing:border-box;width:100%;padding:10px;border:1px solid #d5d9e0;border-radius:8px;resize:vertical;font:inherit;font-size:13px;overflow-wrap:anywhere;color:#1f2329}
+.share-link-card a {display:inline-block;margin-top:10px;color:#3370ff;font-size:14px}
+.copy-message {margin:10px 0 0;font-size:13px;color:#646a73;line-height:1.7}
+
+.local-link-notice {
+  padding: 12px;
+  margin-bottom: 16px;
+  color: #8f4e00;
+  background: #fff4df;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.7;
 }
 
 /* 成功头部 */
@@ -223,12 +275,12 @@ function handleDownloadQr(): void {
 
 /* 说明文字 */
 .desc-text {
-  font-size: 14px;
-  color: #8f959e;
-  line-height: 1.6;
+  font-size: 13px;
+  color: #646a73;
+  line-height: 1.7;
   text-align: center;
-  margin-bottom: 20px;
-  padding: 0 8px;
+  margin-bottom: 18px;
+  padding: 0 12px;
 }
 
 /* 确认单标题卡片 */
@@ -237,18 +289,20 @@ function handleDownloadQr(): void {
   align-items: center;
   gap: 10px;
   background: #fff;
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 16px;
-  margin-bottom: 16px;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.02);
+  margin-bottom: 14px;
+  border: 1px solid #eef0f3;
+  box-shadow: 0 1px 2px rgba(31, 35, 41, 0.03),
+    0 12px 26px -20px rgba(31, 35, 41, 0.35);
 }
 
 .title-bar {
   flex-shrink: 0;
-  width: 4px;
+  width: 3px;
   height: 18px;
   border-radius: 2px;
-  background: #3370ff;
+  background: linear-gradient(180deg, #6f9bff, #3370ff);
 }
 
 .form-title-text {
@@ -256,15 +310,18 @@ function handleDownloadQr(): void {
   font-weight: 600;
   color: #1f2329;
   word-break: break-all;
+  line-height: 1.5;
 }
 
 /* 二维码卡片 */
 .qr-card {
   background: #fff;
-  border-radius: 10px;
-  padding: 24px;
-  margin-bottom: 20px;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.02);
+  border-radius: 12px;
+  padding: 22px 18px;
+  margin-bottom: 18px;
+  border: 1px solid #eef0f3;
+  box-shadow: 0 1px 2px rgba(31, 35, 41, 0.03),
+    0 14px 30px -22px rgba(31, 35, 41, 0.4);
   text-align: center;
 }
 
@@ -275,8 +332,9 @@ function handleDownloadQr(): void {
   width: 200px;
   height: 200px;
   margin: 0 auto 12px;
-  border-radius: 10px;
-  background: #f7f8fa;
+  border-radius: 12px;
+  background: #fff;
+  border: 1px solid #eef0f3;
   overflow: hidden;
 }
 
@@ -313,10 +371,14 @@ function handleDownloadQr(): void {
   justify-content: center;
   gap: 6px;
   height: 44px;
-  border-radius: 8px;
+  border-radius: 10px;
   font-size: 14px;
-  font-weight: 500;
+  font-weight: 600;
   transition: all 0.2s;
+}
+
+.btn:active {
+  transform: scale(0.985);
 }
 
 .btn-icon {
@@ -324,8 +386,12 @@ function handleDownloadQr(): void {
 }
 
 .btn-secondary {
-  background: #f0f1f5;
+  background: #f2f3f5;
   color: #4e5969;
+}
+
+.btn-secondary:hover {
+  background: #e9ebf0;
 }
 
 .btn-secondary:active {
@@ -333,8 +399,14 @@ function handleDownloadQr(): void {
 }
 
 .btn-primary {
-  background: #3370ff;
+  background: linear-gradient(135deg, #5590ff, #3370ff 55%, #2b62e8);
   color: #fff;
+  box-shadow: 0 8px 18px -10px rgba(51, 112, 255, 0.95);
+}
+
+.btn-primary:hover {
+  filter: brightness(1.03);
+  box-shadow: 0 10px 22px -10px rgba(51, 112, 255, 0.9);
 }
 
 .btn-primary:active {

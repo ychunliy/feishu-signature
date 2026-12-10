@@ -18,7 +18,7 @@
         </div>
         <div class="header-titles">
           <h1 class="app-title">签字确认</h1>
-          <p class="app-subtitle">对多维表中数据进行签字确认</p>
+          <p class="app-subtitle">{{ isLocalDebug ? '本地调试 · 对多维表中数据进行签字确认' : '对多维表中数据进行签字确认' }}</p>
         </div>
       </div>
       <div class="header-right">
@@ -47,10 +47,17 @@
 
     <!-- ========== 主内容区域 ========== -->
     <main class="app-content">
+      <p v-if="!initializing && !isBitableAvailable()" class="preview-notice" role="status">界面预览：以下为示例数据，不能创建真实确认单。请从飞书表格打开本地调试插件。</p>
       <!-- 加载中 -->
       <div v-if="initializing" class="state-page">
         <div class="spinner"></div>
         <p class="state-text">正在连接多维表格...</p>
+      </div>
+
+      <div v-else-if="connectionError" class="state-page" role="alert">
+        <p class="state-text">无法读取当前飞书表格</p>
+        <p class="connection-error">{{ connectionError }}</p>
+        <button class="btn btn-primary" @click="initBitable">重新连接</button>
       </div>
 
       <!-- Step 1: 字段选择 -->
@@ -71,11 +78,21 @@
         v-model:form-name="formName"
         v-model:sign-mode="signMode"
         v-model:verify-identity="verifyIdentity"
-        v-model:phone-field="phoneField"
+        v-model:signers="signers"
+        v-model:status-field="statusField"
+        v-model:signature-field="signatureField"
         v-model:selected-record-id="selectedRecordId"
         :available-fields="availableFieldsForConfig"
         :record-options="recordOptions"
+        v-model:row-name-field="rowNameField"
+        v-model:row-phone-field="rowPhoneField"
+        :row-signers="rowSigners"
+        v-model:row-signer-ids="selectedRowSignerIds"
+        :row-loading="rowLoading"
+        :row-error="rowError"
+        @reload-rows="loadRowSigners"
       />
+
 
       <!-- Step 3: 二维码结果 -->
       <QrResult
@@ -83,13 +100,16 @@
         :qr-code-url="qrCodeUrl"
         :share-url="shareUrl"
         :form-name="displayFormName"
+        :verify-identity="verifyIdentity"
+        :sign-mode="signMode"
         @copy-link="onCopyLink"
         @download-qr="onDownloadQr"
       />
+      <p v-if="currentStep === 2 && createError" class="create-error" role="alert">{{ createError }}</p>
     </main>
 
     <!-- ========== 底部按钮栏 ========== -->
-    <footer class="app-footer">
+    <footer v-if="!initializing && !connectionError" class="app-footer">
       <!-- Step 1 -->
       <template v-if="currentStep === 1">
         <button class="btn btn-secondary" @click="handlePreview">
@@ -137,7 +157,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import StepIndicator from './components/StepIndicator.vue'
 import FieldSelector from './components/FieldSelector.vue'
 import FormConfig from './components/FormConfig.vue'
@@ -151,13 +171,16 @@ import {
   getFieldMetaList,
   checkEditable,
 } from './api/bitable'
-import { createSession } from './api/server'
+import { createSession, resolveSigners } from './api/server'
 import type { Signer, SignMode, FieldConfig } from '@shared/types'
 
 // ========== 步骤控制 ==========
 const currentStep = ref(1)
 const initializing = ref(true)
 const creating = ref(false)
+const createError = ref('')
+const isLocalDebug = process.env.NODE_ENV === 'development'
+const connectionError = ref('')
 
 // ========== 连接状态 ==========
 const connectionStatus = ref<'connected' | 'readonly' | 'disconnected'>(
@@ -170,7 +193,7 @@ const statusText = computed(() => {
     case 'readonly':
       return '只读'
     default:
-      return '未连接'
+      return isBitableAvailable() ? '未连接' : '界面预览'
   }
 })
 
@@ -179,13 +202,11 @@ const tables = ref<{ tableId: string; name: string }[]>([])
 const currentTableId = ref('')
 const appToken = ref('')  // Bitable 应用的 appToken (即 baseId)
 const fields = ref<IFieldMeta[]>([])
-/** 表格记录（单人模式选签字人；会签模式即签字人列表） */
+/** 单人签字的目标记录 */
 const recordOptions = ref<{ recordId: string; label: string; phone: string }[]>([])
-/** 当前选中的记录（单人签字目标） */
+/** 当前选中的共同签字记录 */
 const selectedRecordId = ref('')
-const recordIds = computed(() =>
-  selectedRecordId.value ? [selectedRecordId.value] : []
-)
+const recordIds = computed(() => selectedRecordId.value ? [selectedRecordId.value] : [])
 
 // ========== Step 1 状态 ==========
 const selectedFieldIds = ref<string[]>([])
@@ -195,10 +216,54 @@ const hideZero = ref(false)
 // ========== Step 2 状态 ==========
 const formName = ref('')
 const signMode = ref<SignMode>('single')
-const verifyIdentity = ref(true)
-const phoneField = ref('')
+const verifyIdentity = ref(false)
+const signers = ref<Signer[]>([{ id: 'draft-1', name: '', phone: '' }])
 const statusField = ref('签字状态')
 const signatureField = ref('签名图片')
+const rowNameField = ref('')
+const rowPhoneField = ref('')
+const rowSigners = ref<Signer[]>([])
+const selectedRowSignerIds = ref<string[]>([])
+const rowRecordIds = ref<string[]>([])
+const rowLoading = ref(false)
+const rowError = ref('')
+let rowReadVersion = 0
+
+watch(fields, list => {
+  rowNameField.value = list.find(f => /^(姓名|客户名称|名称)$/.test(f.name) && [1,3].includes(f.type))?.name || ''
+  rowPhoneField.value = list.find(f => /^(手机号码|手机号|联系电话|电话)$/.test(f.name) && [1,13].includes(f.type))?.name || ''
+})
+watch([signMode, rowNameField, rowPhoneField, currentTableId], () => { void loadRowSigners() })
+
+async function loadRowSigners(): Promise<void> {
+  const version = ++rowReadVersion
+  rowSigners.value = []
+  selectedRowSignerIds.value = []
+  rowRecordIds.value = []
+  rowError.value = ''
+  rowLoading.value = false
+  if (signMode.value === 'single') return
+  if (!rowNameField.value || !rowPhoneField.value) { rowError.value = '请选择姓名列和手机号列'; return }
+  if (!isBitableAvailable()) {
+    rowSigners.value = recordOptions.value.map(r => ({ id: r.recordId, name: r.label, maskedPhone: r.phone.slice(0,3) + '****' + r.phone.slice(-4) }))
+    selectedRowSignerIds.value = rowSigners.value.map(s => s.id)
+    return
+  }
+  rowLoading.value = true
+  try {
+    const table = (await getTableList()).find(t => t.tableId === currentTableId.value)
+    if (!table) throw new Error('找不到当前数据表')
+    const ids = [...new Set(await table.getRecordIdList())]
+    if (!ids.length || ids.length > 1000) throw new Error('逐行签字支持1至1000条记录，请调整表格后重新读取')
+    const signers = await resolveSigners({ appToken: appToken.value, tableId: currentTableId.value, recordIds: ids, participantMode: 'rows', rowSignerFields: {nameField:rowNameField.value,phoneField:rowPhoneField.value} })
+    if (version !== rowReadVersion) return
+    rowSigners.value = signers
+    selectedRowSignerIds.value = signers.map(s => s.id)
+    rowRecordIds.value = ids
+  } catch (e) {
+    if (version === rowReadVersion) rowError.value = e instanceof Error ? e.message : '读取表格名单失败'
+  } finally { if (version === rowReadVersion) rowLoading.value = false }
+}
 
 // ========== Step 3 状态 ==========
 const qrCodeUrl = ref('')
@@ -209,19 +274,9 @@ const displayFormName = computed(
   () => formName.value || defaultFormName.value
 )
 
-/** 会签签字人：直接取表格中的记录，无需手动录入 */
-const tableSigners = computed<Signer[]>(() =>
-  recordOptions.value.map((o) => ({
-    id: `record_${o.recordId}`,
-    name: o.label,
-    phone: o.phone,
-  }))
-)
-
 /** 传递给 FormConfig 的可选字段列表 */
 const availableFieldsForConfig = computed<FieldConfig[]>(() =>
   fields.value
-    .filter((f) => selectedFieldIds.value.includes(f.id))
     .map((f, index) => ({
       id: f.id,
       name: f.name,
@@ -234,8 +289,11 @@ const availableFieldsForConfig = computed<FieldConfig[]>(() =>
 const defaultFormName = computed(() => {
   const tableName =
     tables.value.find((t) => t.tableId === currentTableId.value)?.name || ''
-  return tableName ? `${tableName}签字确认单` : '签字确认单'
+  return tableName || '签字确认单'
 })
+
+// 初次读取和切换数据表时用表名填充，保留在当前表内手动编辑的名称。
+watch(defaultFormName, name => { formName.value = name }, { immediate: true })
 
 // ========== Toast ==========
 const toastVisible = ref(false)
@@ -252,38 +310,65 @@ function showToast(msg: string): void {
 }
 
 // ========== 初始化 ==========
+async function connectStep<T>(label: string, request: () => Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      request(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('飞书未在 15 秒内响应，请刷新表格后重试')), 15000)
+      }),
+    ])
+  } catch (e) {
+    throw new Error(`${label}：${e instanceof Error ? e.message : String(e)}`)
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
 async function initBitable(): Promise<void> {
   initializing.value = true
+  connectionError.value = ''
 
   if (!isBitableAvailable()) {
-    initMockData()
+    if (window.parent === window) {
+      initMockData()
+    } else {
+      connectionError.value = '未收到飞书插件运行信息，请从带 debugPort=8080 的表格页面重新打开本地调试插件。'
+    }
     connectionStatus.value = 'disconnected'
     initializing.value = false
     return
   }
 
   try {
-    const editable = await checkEditable()
-    connectionStatus.value = editable ? 'connected' : 'readonly'
+    const editable = await connectStep('检查表格权限', checkEditable)
 
-    const tableMetaList = await getTableMetaList()
+    const tableMetaList = await connectStep('读取数据表列表', getTableMetaList)
     tables.value = tableMetaList
 
-    const selection = await getSelection()
+    const selection = await connectStep('读取当前数据表', getSelection)
     currentTableId.value = selection.tableId
     appToken.value = selection.baseId  // baseId 即 appToken, 用于后端回写飞书表格
 
-    const fieldMetaList = await getFieldMetaList()
+    const fieldMetaList = await connectStep('读取字段', getFieldMetaList)
     fields.value = fieldMetaList
 
     // 加载记录，供单人模式选择签字人；默认选中表格里当前选中的那一行
-    await loadRecordOptions(selection.recordId)
+    await connectStep('读取表格记录', () => loadRecordOptions(selection.recordId))
 
     // 默认选中所有字段
     selectedFieldIds.value = fieldMetaList.map((f) => f.id)
+    connectionStatus.value = editable ? 'connected' : 'readonly'
   } catch (e) {
-    showToast(e instanceof Error ? e.message : '初始化失败，使用模拟数据')
-    initMockData()
+    connectionError.value = e instanceof Error ? e.message : '连接飞书失败，请刷新表格后重试'
+    tables.value = []
+    fields.value = []
+    selectedFieldIds.value = []
+    recordOptions.value = []
+    selectedRecordId.value = ''
+    currentTableId.value = ''
+    appToken.value = ''
     connectionStatus.value = 'disconnected'
   } finally {
     initializing.value = false
@@ -293,7 +378,7 @@ async function initBitable(): Promise<void> {
 /** 开发模式模拟数据 */
 function initMockData(): void {
   tables.value = [
-    { tableId: 'tbl_mock1', name: '销售订单' },
+    { tableId: 'tbl_mock1', name: '签字测试表（示例）' },
     { tableId: 'tbl_mock2', name: '客户信息' },
     { tableId: 'tbl_mock3', name: '合同台账' },
   ]
@@ -311,12 +396,13 @@ function initMockData(): void {
 function loadMockFields(tableId: string): void {
   const mockFieldsMap: Record<string, IFieldMeta[]> = {
     tbl_mock1: [
-      { id: 'fld1', name: '订单编号', type: 1, property: {} },
-      { id: 'fld2', name: '客户名称', type: 1, property: {} },
+      { id: 'fld1', name: '姓名', type: 3, property: {} },
+      { id: 'fld2', name: '手机号码', type: 13, property: {} },
       { id: 'fld3', name: '订单金额', type: 2, property: {} },
       { id: 'fld4', name: '下单日期', type: 5, property: {} },
       { id: 'fld5', name: '是否付款', type: 7, property: {} },
-      { id: 'fld6', name: '销售负责人', type: 11, property: {} },
+      { id: 'fld6', name: '签字状态', type: 1, property: {} },
+      { id: 'fld7', name: '签名图片', type: 17, property: {} },
     ],
     tbl_mock2: [
       { id: 'fld_a', name: '客户名称', type: 1, property: {} },
@@ -390,16 +476,18 @@ async function loadRecordOptions(preselectId: string): Promise<void> {
       selectedRecordId.value = ''
       return
     }
-    const records = await table.getRecords({ pageSize: 500 })
-    const nameField = fields.value.find((f) => /姓名|名字|名称|联系人/.test(f.name))
-    const phoneMeta = fields.value.find((f) => /手机|电话/.test(f.name))
+    const ids = await table.getRecordIdList()
+    const records = []
+    const optionIds = [...new Set([...(preselectId && ids.includes(preselectId) ? [preselectId] : []), ...ids.slice(0, 100)])]
+    for (let i = 0; i < optionIds.length; i += 10) records.push(...await Promise.all(optionIds.slice(i, i + 10).map(id => table.getRecord(id))))
+    const nameMeta = fields.value.find(f => /^(姓名|客户名称|合同编号|订单编号|名称)$/.test(f.name)) || fields.value[0]
+    const phoneMeta = fields.value.find(f => /^(手机号码|手机号|联系电话|电话)$/.test(f.name))
 
     recordOptions.value = records
       .map((r, index) => {
-        const name = nameField ? cellToText(r.fields[nameField.id]) : ''
+        const name = nameMeta ? cellToText(r.fields[nameMeta.id]) : ''
         const phone = phoneMeta ? cellToText(r.fields[phoneMeta.id]) : ''
-        // 跳过完全空白的行
-        if (!name && !phone) return null
+        // 即使没有姓名和手机号，记录仍可用于无需验证的签字。
         return {
           recordId: r.recordId,
           label: name || phone || `记录 ${index + 1}`,
@@ -441,6 +529,7 @@ function goPrev(): void {
 // ========== 创建确认单 ==========
 async function handleCreate(): Promise<void> {
   if (creating.value) return
+  createError.value = ''
 
   // 确认单名称必填
   if (!formName.value.trim()) {
@@ -448,40 +537,16 @@ async function handleCreate(): Promise<void> {
     return
   }
 
-  // 单人模式必须指定签字人（哪一行记录）
-  if (signMode.value === 'single' && !selectedRecordId.value) {
-    showToast('请选择要签字的记录')
-    return
-  }
-
-  // 会签模式：签字人直接来自表格记录
-  if (signMode.value === 'multi') {
-    if (recordOptions.value.length === 0) {
-      showToast('未读取到表格记录，请确认数据表中已有数据')
-      return
-    }
-    if (verifyIdentity.value && recordOptions.value.some((o) => !o.phone)) {
-      showToast('表格中存在未填写手机号的记录，请补充后再创建')
-      return
-    }
-  }
-
-  // 身份验证模式下校验验证字段
-  if (verifyIdentity.value && !phoneField.value) {
-    showToast('请选择验证字段用于身份验证')
-    return
-  }
-
+  if (!isBitableAvailable()) { showToast('这是界面预览，请在飞书中创建真实确认单'); return }
+  const rows = signMode.value !== 'single'
+  if (rows && (rowLoading.value || rowError.value || !rowSigners.value.length)) { showToast(rowError.value || '请等待表格名单读取完成'); return }
+  if (rows && !selectedRowSignerIds.value.length) { showToast('请至少勾选一位签字人'); return }
+  if (!rows && !recordIds.value.length) { showToast('请选择签字记录'); return }
+  if (!rows && !recordOptions.value.some(r => r.recordId === selectedRecordId.value)) { showToast('所选记录已失效，请重新选择签字记录'); return }
+  if (!rows && (!signers.value.length || signers.value.length > 50)) { showToast('请配置1至50位签字人'); return }
+  if (!rows && verifyIdentity.value && signers.value.some(s => !s.name.trim() || !/^1\d{10}$/.test((s.phone || '').replace(/[\s()-]/g, '').replace(/^\+?86(?=1\d{10}$)/, '')))) { showToast('请填写每位签字人的姓名和完整11位手机号'); return }
+  if (!fields.value.some(f => f.name === statusField.value && [1,3,7].includes(f.type)) || !fields.value.some(f => f.name === signatureField.value && f.type === 17)) { showToast('请选择签字状态列和签名图片附件列'); return }
   creating.value = true
-
-  // 开发模式：模拟创建结果
-  if (!isBitableAvailable()) {
-    setTimeout(() => {
-      mockCreateResult()
-      creating.value = false
-    }, 800)
-    return
-  }
 
   try {
     const tableName =
@@ -505,20 +570,10 @@ async function handleCreate(): Promise<void> {
       formName: formName.value.trim(),
       signMode: signMode.value,
       verifyIdentity: verifyIdentity.value,
-      signers:
-        signMode.value === 'multi'
-          ? tableSigners.value
-          : (() => {
-              // 单人签字：把选中的签字人姓名带入会话，供 H5 验证页展示
-              const selected = recordOptions.value.find(
-                (o) => o.recordId === selectedRecordId.value
-              )
-              return selected
-                ? [{ id: `record_${selected.recordId}`, name: selected.label, phone: selected.phone }]
-                : []
-            })(),
-      recordIds: recordIds.value,
-      phoneField: phoneField.value || undefined,
+      signers: rows ? [] : signers.value.map(s => ({ id: s.id, name: s.name.trim(), ...(verifyIdentity.value ? { phone: s.phone } : {}) })),
+      participantMode: rows ? 'rows' : 'manual',
+      ...(rows ? { rowSignerFields: { nameField: rowNameField.value, phoneField: rowPhoneField.value }, rowSignerIds: selectedRowSignerIds.value } : {}),
+      recordIds: rows ? rowRecordIds.value : recordIds.value,
       writebackConfig: {
         statusField: statusField.value || '签字状态',
         signatureField: signatureField.value || '签名图片',
@@ -529,56 +584,11 @@ async function handleCreate(): Promise<void> {
     shareUrl.value = response.shareUrl
     currentStep.value = 3
   } catch (e) {
-    showToast(e instanceof Error ? e.message : '创建失败，请重试')
+    createError.value = e instanceof Error ? e.message : '创建失败，请重试'
+    showToast(createError.value)
   } finally {
     creating.value = false
   }
-}
-
-/** 模拟创建结果（开发模式） */
-function mockCreateResult(): void {
-  qrCodeUrl.value = generateMockQrCode()
-  const mockSessionId = `mock_${Date.now()}`
-  shareUrl.value = `${window.location.origin.replace(
-    /:\d+$/,
-    ':5174'
-  )}/?sessionId=${mockSessionId}&recordId=rec_001`
-  currentStep.value = 3
-  showToast('（模拟环境）确认单已创建')
-}
-
-/** 生成模拟二维码 SVG */
-function generateMockQrCode(): string {
-  const size = 25
-  const cell = 8
-  const total = size * cell
-  let rects = ''
-
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const isCorner =
-        (x < 7 && y < 7) ||
-        (x >= size - 7 && y < 7) ||
-        (x < 7 && y >= size - 7)
-
-      if (isCorner) {
-        const cx = x < 7 ? x : x - (size - 7)
-        const cy = y < 7 ? y : y - (size - 7)
-        const isBorder = cx === 0 || cx === 6 || cy === 0 || cy === 6
-        const isInner = cx >= 2 && cx <= 4 && cy >= 2 && cy <= 4
-        if (isBorder || isInner) {
-          rects += `<rect x="${x * cell}" y="${y * cell}" width="${cell}" height="${cell}" fill="#1f2329"/>`
-        }
-      } else {
-        if ((x * 7 + y * 13 + x * y * 3) % 3 === 0) {
-          rects += `<rect x="${x * cell}" y="${y * cell}" width="${cell}" height="${cell}" fill="#1f2329"/>`
-        }
-      }
-    }
-  }
-
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${total}" height="${total}" viewBox="0 0 ${total} ${total}"><rect width="${total}" height="${total}" fill="#fff"/>${rects}</svg>`
-  return `data:image/svg+xml,${encodeURIComponent(svg)}`
 }
 
 // ========== 在线预览 ==========
@@ -626,6 +636,8 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.create-error{padding:12px;border:1px solid #f3b6b1;border-radius:8px;background:#fff1f0;color:#b42318;font-size:13px;line-height:1.7;overflow-wrap:anywhere}
+.preview-notice {padding:12px;background:#fff7e8;color:#8a5200;border:1px solid #f3d299;border-radius:8px;font-size:13px;line-height:1.6;margin-bottom:12px}
 .widget-app {
   display: flex;
   flex-direction: column;
@@ -800,6 +812,15 @@ onMounted(() => {
   to {
     transform: rotate(360deg);
   }
+}
+
+.connection-error {
+  max-width: 100%;
+  padding: 0 20px;
+  color: #c23b3b;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 
 .state-text {

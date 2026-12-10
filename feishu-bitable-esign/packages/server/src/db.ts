@@ -7,7 +7,7 @@ import path from 'path';
 
 // 使用 process.cwd() 作为基础目录 (npm 脚本始终从 packages/server 运行)
 const SERVER_ROOT = process.cwd();
-const dbPath = path.resolve(SERVER_ROOT, 'data.db');
+const dbPath = process.env.DB_PATH || path.resolve(SERVER_ROOT, 'data.db');
 const db = new Database(dbPath);
 
 // 启用 WAL 模式提升并发读取性能
@@ -296,4 +296,13 @@ export function markRecordViewed(
   }
 }
 
+db.exec(`
+  CREATE TABLE IF NOT EXISTS signer_auth (
+    token_hash TEXT PRIMARY KEY, session_id TEXT NOT NULL, signer_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS auth_limits (
+    scope TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL
+  );
+`);
 export default db;

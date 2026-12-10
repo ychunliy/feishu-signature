@@ -1,0 +1,53 @@
+// Prints configuration status, never credential values or record contents.
+const fs = require('fs');
+const path = require('path');
+require('dotenv').config({ path: path.resolve(__dirname, '../packages/server/.env') });
+const { normalizePublicUrl } = require('../packages/server/dist/packages/server/src/services/public-url');
+const target = { appToken: 'K2ZubErWjaCrD1sIDjbcwOlKnxr', tableId: 'tbl9nr8g2C37AfPM' };
+const args = new Set(process.argv.slice(2));
+async function main() {
+  const publicUrl = normalizePublicUrl(process.env.BASE_URL || '', true);
+  if (!/^cli_[a-zA-Z0-9]+$/.test(process.env.FEISHU_APP_ID || '') || !process.env.FEISHU_APP_SECRET || /your_|请填写/i.test(process.env.FEISHU_APP_SECRET)) {
+    throw new Error('请在服务器 .env 填写有效的飞书 App ID 和 App Secret');
+  }
+  const h5 = path.resolve(__dirname, '../packages/h5/dist/index.html');
+  if (!fs.existsSync(h5)) throw new Error('缺少 H5 构建文件');
+  console.log('公网地址、应用凭证格式和 H5 文件检查通过：' + publicUrl);
+  if (args.has('--local')) return;
+  async function json(url, options) {
+    const response = await fetch(url, { ...options, signal: AbortSignal.timeout(15000) });
+    if (!response.ok) throw new Error('飞书接口 HTTP ' + response.status);
+    const data = await response.json();
+    if (data.code !== 0) throw new Error('飞书接口失败，错误码 ' + data.code + '，请检查应用凭证、表格权限和授权范围');
+    return data;
+  }
+  const token = await json('https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ app_id: process.env.FEISHU_APP_ID, app_secret: process.env.FEISHU_APP_SECRET }),
+  });
+  console.log('飞书应用凭证验证通过');
+  const headers = { Authorization: 'Bearer ' + token.tenant_access_token };
+  const prefix = `https://open.feishu.cn/open-apis/bitable/v1/apps/${target.appToken}/tables/${target.tableId}`;
+  const fields = await json(prefix + '/fields?page_size=100', { headers });
+  await json(prefix + '/records?page_size=1', { headers });
+  console.log('签字测试表：字段和记录读取通过');
+  const items = fields.data.items;
+  if (!items.some(f => f.field_name === '签字状态' && f.type === 1)) throw new Error('请将「签字状态」配置为文本字段');
+  if (!items.some(f => f.field_name === '签名图片' && f.type === 17)) throw new Error('请将「签名图片」配置为附件字段');
+  console.log('回写字段名称和类型检查通过（未执行写入）');
+  console.log('签字人在插件列表直接填写姓名和预留手机号，无需通讯录手机号权限。');
+  if (args.has('--public')) {
+    const health = await fetch(publicUrl + '/health', { signal: AbortSignal.timeout(15000) }).then(r => r.json());
+    if (health.version !== '2026-12-10-row-signers' || health.publicUrl !== publicUrl) throw new Error('公网服务版本或 BASE_URL 不匹配');
+    const page = await fetch(publicUrl + '/h5/', { signal: AbortSignal.timeout(15000) });
+    if (!page.ok) throw new Error('公网 H5 页面无法访问');
+    const html = await page.text();
+    const script = html.match(/<script[^>]+src="([^"]+)"/);
+    if (!script) throw new Error('公网 H5 页面缺少脚本');
+    const asset = await fetch(new URL(script[1], publicUrl + '/h5/'), { signal: AbortSignal.timeout(15000) });
+    if (!asset.ok || !/javascript/.test(asset.headers.get('content-type') || '')) throw new Error('公网 H5 脚本无法加载');
+    console.log('公网版本、H5 页面和脚本检查通过');
+  }
+  console.log('检查完成。手机扫码签名及实际回写，仍需创建新确认单进行验证。');
+}
+main().catch(error => { console.error('检查未通过：' + error.message); process.exitCode = 1; });

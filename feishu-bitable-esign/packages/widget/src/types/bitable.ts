@@ -32,6 +32,7 @@ export interface IRecord {
 
 /** 数据表实例 */
 export interface ITable {
+  getRecords(params?: {pageSize?: number}): Promise<IRecord[]>
   name: string
   tableId: string
   /** 新增记录 */

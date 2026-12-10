@@ -29,61 +29,27 @@
     <!-- ========== 身份验证页面 ========== -->
     <div v-else-if="pageState === 'verify'" class="verify-page">
       <header class="nav-bar">
-        <span class="nav-title">身份验证</span>
+        <span class="nav-title">手机号核对</span>
       </header>
       <main class="content">
         <p v-if="sessionInfo?.formName" class="verify-form-name">
           确认单：{{ sessionInfo.formName }}
         </p>
 
-        <!-- 单签：显示当前要验证的签字人 -->
-        <div v-if="verifySigner" class="card verify-current">
-          <div class="verify-current-text">
-            <span class="verify-current-label">当前签字人</span>
-            <span class="verify-current-name">{{ verifySigner.name }}</span>
-          </div>
-          <span class="verify-current-badge">待验证</span>
-        </div>
-
-        <!-- 会签：显示签字人名单 -->
-        <div v-else-if="verifySignerList.length" class="card verify-current verify-current-col">
-          <span class="verify-current-label">
-            本确认单共 {{ verifySignerList.length }} 位签字人
-          </span>
-          <div class="verify-current-names">
-            <span
-              v-for="signer in verifySignerList"
-              :key="signer.id"
-              class="verify-chip"
-            >{{ signer.name }}</span>
-          </div>
-        </div>
-
         <div class="card verify-card">
-          <div class="verify-icon">
-            <svg viewBox="0 0 48 48" width="48" height="48">
-              <circle cx="24" cy="24" r="22" fill="rgba(51,112,255,0.08)" />
-              <path d="M24 14a6 6 0 1 1 0 12 6 6 0 0 1 0-12zm0 16c-7 0-12 3-12 6v2h24v-2c0-3-5-6-12-6z" fill="#3370ff" />
-            </svg>
+          <h2 class="verify-title">核对签字人手机号</h2>
+          <p class="verify-desc">请选择本人姓名，输入制表人预留的完整11位手机号，核对一致后继续签字。</p>
+          <p v-if="sessionInfo?.signMode === 'sequential'" class="verify-desc">按姓名拼音依次签字，前一位签完才能继续。</p>
+          <select v-model="selectedSignerId" class="text-input" aria-label="选择签字人" :disabled="verifying" @change="resetVerification">
+            <option value="">请选择签字人</option>
+            <option v-for="s in sessionInfo?.signers || []" :key="s.id" :value="s.id" :disabled="s.canSign === false && !s.isSigned">{{ s.name }} · {{ s.maskedPhone }}{{ s.isSigned ? ' · 已签' : s.waitingFor ? ` · 等待${s.waitingFor}` : '' }}</option>
+          </select>
+          <button class="retry-btn" @click="refreshProgress">刷新签字进度</button>
+          <div class="input-group" style="margin-top:16px">
+            <input v-model="phoneInput" class="text-input" type="tel" inputmode="numeric" maxlength="11" aria-label="完整手机号" placeholder="请输入完整的11位手机号" autocomplete="tel-national" @keyup.enter="handleVerify" />
           </div>
-          <p class="verify-title">请验证您的身份</p>
-          <p class="verify-desc">{{ verifyDesc }}</p>
-          <div class="input-group">
-            <input
-              v-model="phoneInput"
-              type="text"
-              :placeholder="verifyPlaceholder"
-              class="text-input"
-              @keyup.enter="handleVerify"
-            />
-            <button
-              class="verify-btn"
-              :disabled="!isPhoneInputValid || verifying"
-              @click="handleVerify"
-            >
-              {{ verifying ? '验证中...' : '验证身份' }}
-            </button>
-          </div>
+          <p class="verify-desc">仅核对号码是否一致，不发送短信。</p>
+          <button class="verify-btn" style="margin-top:16px;width:100%" :disabled="!isPhoneInputValid || verifying" @click="handleVerify">{{ verifying ? '核对中…' : '核对并继续' }}</button>
         </div>
       </main>
     </div>
@@ -91,11 +57,12 @@
     <!-- ========== 记录列表页面 ========== -->
     <div v-else-if="pageState === 'records' && verifiedSigner" class="records-page">
       <header class="nav-bar">
-        <button class="nav-btn" @click="handleBackToVerify" aria-label="返回">
+        <button v-if="sessionInfo?.verifyIdentity" class="nav-btn" @click="handleBackToVerify" aria-label="返回">
           <svg viewBox="0 0 24 24" width="22" height="22">
             <path d="M15 6L9 12L15 18" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none" />
           </svg>
         </button>
+        <div v-else style="width: 40px"></div>
         <span class="nav-title">签字列表</span>
         <div style="width: 40px"></div>
       </header>
@@ -182,7 +149,8 @@
         <!-- 会签状态展示 -->
         <template v-if="sessionData.allSigners && sessionData.allSigners.length > 1">
           <div class="card signers-status-card">
-            <div class="card-title">签字状态 (会签)</div>
+            <div class="card-title">{{ sessionData.signMode === 'sequential' ? '逐级签字进度' : '会签进度' }}</div>
+            <p class="verify-desc">签字状态自动更新，已完成的签名显示在姓名下方。</p>
             <div
               v-for="signer in sessionData.allSigners"
               :key="signer.signerId"
@@ -201,6 +169,10 @@
               >
                 {{ signer.isSigned ? '已签' : '待签' }}
               </span>
+              <div v-if="signer.isSigned && signer.signatureUrl" class="completed-signature">
+                <img :src="signer.signatureUrl" :alt="`${signer.name}的签名`" />
+                <small v-if="signer.signedAt">{{ formatTime(signer.signedAt) }}</small>
+              </div>
             </div>
           </div>
         </template>
@@ -232,6 +204,7 @@
         </template>
 
         <!-- 未签字：签名区域 -->
+        <template v-else-if="sessionData.canSign === false"><div class="card"><p>请等待 {{ sessionData.waitingFor }} 完成签字。</p><button @click="loadRecordData">刷新进度</button></div></template>
         <template v-else>
           <div class="card signature-card">
             <div class="signature-header">
@@ -264,7 +237,7 @@
     </div>
 
     <!-- ========== 成功状态 ========== -->
-    <div v-else-if="pageState === 'success'" class="state-page result-page">
+    <div v-else-if="pageState === 'success' || pageState === 'complete'" class="state-page result-page" role="status" aria-live="polite">
       <div class="result-icon result-icon-success">
         <svg viewBox="0 0 64 64" width="60" height="60">
           <circle cx="32" cy="32" r="30" fill="url(#successGrad)" />
@@ -277,13 +250,18 @@
           <path d="M20 33L28 41L44 25" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" fill="none" />
         </svg>
       </div>
-      <h2 class="result-title">签字确认成功</h2>
-      <p class="result-desc">您的电子签名已提交，结果已同步回多维表格</p>
+      <h2 class="result-title">{{ pageState === 'complete' ? '全部签字完成' : '签字确认成功' }}</h2>
+      <p class="result-desc">{{ pageState === 'complete' ? '本确认单的所有签字人均已完成签字。' : submitMessage }}</p>
+      <p v-if="pageState === 'complete' && writebackFailed" class="result-desc result-desc-error">{{ submitMessage }}</p>
 
       <div class="result-info">
-        <div v-if="sessionData" class="result-info-row">
+        <div v-if="sessionInfo" class="result-info-row">
           <span class="result-info-label">确认单</span>
-          <span class="result-info-value">{{ sessionData.formName }}</span>
+          <span class="result-info-value">{{ sessionInfo.formName }}</span>
+        </div>
+        <div v-if="pageState === 'complete'" class="result-info-row">
+          <span class="result-info-label">完成进度</span>
+          <span class="result-info-value">{{ sessionInfo?.signers.length }} / {{ sessionInfo?.signers.length }} 人已完成</span>
         </div>
         <div v-if="signerNameText" class="result-info-row">
           <span class="result-info-label">签字人</span>
@@ -337,11 +315,11 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import SignaturePad from './components/SignaturePad.vue'
-import { verifyPhone, getSessionData, getSessionInfo, submitSignature } from './api'
+import { verifyPhone, getSessionData, getSessionInfo, submitSignature, setAuthToken, getMyRecords } from './api'
 import type { SessionDetail, SessionInfo, VerifiedSigner } from '@shared/types'
 
 // ========== 类型定义 ==========
-type PageState = 'loading' | 'error' | 'verify' | 'records' | 'form' | 'success' | 'failed'
+type PageState = 'loading' | 'error' | 'verify' | 'records' | 'form' | 'success' | 'complete' | 'failed'
 
 // ========== 路由参数 ==========
 const sessionId = ref('')
@@ -421,67 +399,54 @@ function showToast(msg: string): void {
 
 // ========== 身份验证 ==========
 const phoneInput = ref('')
+const selectedSignerId = ref('')
 const verifying = ref(false)
 const verifiedSigner = ref<VerifiedSigner | null>(null)
-
-// ========== 会话信息（验证页展示签字人） ==========
 const sessionInfo = ref<SessionInfo | null>(null)
-
-/** 当前应验证的签字人（单人签到时唯一） */
-const verifySigner = computed(() => {
-  const signers = sessionInfo.value?.signers || []
-  return signers.length === 1 ? signers[0] : null
-})
-
-/** 会签模式下的签字人名单 */
-const verifySignerList = computed(() => {
-  const signers = sessionInfo.value?.signers || []
-  return signers.length > 1 ? signers : []
-})
-
-/** 需要验证的字段名（插件中选中的字段） */
-const verifyFieldName = computed(() => sessionInfo.value?.phoneField || '')
-
-/** 验证输入框占位提示 */
-const verifyPlaceholder = computed(() =>
-  verifyFieldName.value ? `请输入${verifyFieldName.value}` : '请输入验证信息'
-)
-
-/** 验证说明文案 */
-const verifyDesc = computed(() => {
-  const name = verifySigner.value?.name
-  const field = verifyFieldName.value
-  if (name && field) {
-    return `${name}，请输入与多维表格「${field}」字段一致的内容以完成身份验证`
-  }
-  if (field) {
-    return `请输入与多维表格「${field}」字段一致的内容以完成身份验证`
-  }
-  return '输入与表格中该字段一致的内容以确认签字身份'
-})
-
-async function loadSessionInfo(): Promise<void> {
+const submitMessage = ref('')
+const writebackFailed = ref(false)
+const isPhoneInputValid = computed(() => !!selectedSignerId.value && /^1\d{10}$/.test(phoneInput.value))
+function showCompletion(info: SessionInfo): boolean {
+  if (!info.signers.length || !info.signers.every(s => s.isSigned === true)) return false
+  phoneInput.value = ''
+  hasMoreRecords.value = false
+  pageState.value = 'complete'
+  return true
+}
+function resetVerification(): void {
+  phoneInput.value = ''
+  setAuthToken('')
+  verifiedSigner.value = null
+  currentSignerId.value = ''
+  sessionData.value = null
+  lastPayload.value = null
+}
+async function refreshProgress(): Promise<void> {
   try {
     sessionInfo.value = await getSessionInfo(sessionId.value)
-  } catch {
-    sessionInfo.value = null
-  }
+    if (showCompletion(sessionInfo.value)) return
+    const selected = sessionInfo.value.signers.find(s => s.id === selectedSignerId.value)
+    if (selected?.canSign === false && !selected.isSigned) {
+      selectedSignerId.value = ''
+      resetVerification()
+    }
+    showToast('签字进度已刷新')
+  } catch (e) { showToast(e instanceof Error ? e.message : '获取签字进度失败') }
 }
-
-const isPhoneInputValid = computed(() => phoneInput.value.trim().length > 0)
-
-function maskPhone(phone: string): string {
-  if (phone.length < 7) return phone
-  return phone.slice(0, 3) + '****' + phone.slice(-4)
-}
-
+function maskPhone(phone: string): string { return phone.length >= 7 ? phone.slice(0,3)+'****'+phone.slice(-4) : phone }
 async function handleVerify(): Promise<void> {
   if (!isPhoneInputValid.value || verifying.value) return
   verifying.value = true
   try {
-    const result = await verifyPhone(sessionId.value, phoneInput.value)
+    const signerId = selectedSignerId.value
+    const result = await verifyPhone(sessionId.value, signerId, phoneInput.value)
+    if (pageState.value === 'complete') return
+    if (selectedSignerId.value !== signerId) return
     if (result.verified && result.signer) {
+      phoneInput.value = ''
+      setAuthToken(result.authToken || '')
       verifiedSigner.value = result.signer
+      currentSignerId.value = result.signer.signerId
       // 如果有指定的 recordId (直接链接), 直接跳转到签字表单
       if (currentRecordId.value) {
         currentSignerId.value = result.signer.signerId
@@ -490,7 +455,7 @@ async function handleVerify(): Promise<void> {
         pageState.value = 'records'
       }
     } else {
-      showToast('手机号未匹配到签字人，请确认后重试')
+      showToast('手机号核对失败，请重试')
     }
   } catch (e) {
     showToast(e instanceof Error ? e.message : '验证失败，请重试')
@@ -501,7 +466,7 @@ async function handleVerify(): Promise<void> {
 
 function handleBackToVerify(): void {
   verifiedSigner.value = null
-  phoneInput.value = ''
+  resetVerification()
   pageState.value = 'verify'
 }
 
@@ -520,6 +485,7 @@ async function loadRecordData(): Promise<void> {
       currentRecordId.value,
       currentSignerId.value || undefined
     )
+    if (pageState.value !== 'loading') return
     sessionData.value = data
     const ext = data as SessionDetail & { signatureUrl?: string }
     signatureUrl.value = ext.signatureUrl || ''
@@ -530,15 +496,36 @@ async function loadRecordData(): Promise<void> {
   }
 }
 
-function handleBackToRecords(): void {
-  // 重新验证以刷新记录状态
-  if (verifiedSigner.value) {
-    handleVerify().then(() => {
-      // handleVerify 会设置 pageState
-    })
-  } else {
-    pageState.value = 'verify'
-  }
+let refreshingProgress = false
+async function updateLiveProgress(): Promise<void> {
+  if (document.hidden || refreshingProgress || submitting.value || verifying.value) return
+  if (!['form', 'verify', 'records', 'success'].includes(pageState.value)) return
+  refreshingProgress = true
+  try {
+    const info = await getSessionInfo(sessionId.value)
+    if (submitting.value || verifying.value || !['form', 'verify', 'records', 'success'].includes(pageState.value)) return
+    sessionInfo.value = info
+    if (showCompletion(info)) return
+    if (pageState.value === 'form' && sessionData.value && currentSignerId.value && info.signMode !== 'single') {
+      const recordId = currentRecordId.value
+      const signerId = currentSignerId.value
+      const latest = await getSessionData(sessionId.value, recordId, signerId)
+      if (pageState.value === 'form' && currentRecordId.value === recordId && currentSignerId.value === signerId) {
+        sessionData.value = latest
+        signatureUrl.value = (latest as SessionDetail & { signatureUrl?: string }).signatureUrl || ''
+      }
+    }
+  } catch { /* 自动刷新失败时保留当前签字内容，下次重试。 */ }
+  finally { refreshingProgress = false }
+}
+
+async function handleBackToRecords(): Promise<void> {
+  if (!verifiedSigner.value) { pageState.value = 'verify'; return }
+  try {
+    verifiedSigner.value.records = await getMyRecords(sessionId.value, verifiedSigner.value.signerId)
+    currentRecordId.value = ''
+    pageState.value = 'records'
+  } catch(e) { showToast(e instanceof Error ? e.message : '获取签字进度失败'); handleBackToVerify() }
 }
 
 // ========== 签名 ==========
@@ -565,7 +552,7 @@ function onSignatureChange(empty: boolean): void {
 }
 
 const canSubmit = computed(() => {
-  if (!sessionData.value || sessionData.value.isSigned) return false
+  if (!sessionData.value || sessionData.value.isSigned || sessionData.value.canSign === false) return false
   if (signatureEmpty.value) return false
   return true
 })
@@ -575,12 +562,19 @@ async function submit(payload: SubmitPayload): Promise<void> {
   submitting.value = true
   try {
     const result = await submitSignature(sessionId.value, payload)
+    submitMessage.value = result.message
+    writebackFailed.value = result.writebackSuccess === false
     receiptUrl.value = result.receiptUrl || ''
     hasMoreRecords.value = result.hasMoreRecords || false
     signerNameText.value = payload.signerName || ''
     signedTimeText.value = formatTime(new Date().toISOString())
     failedMsg.value = ''
     pageState.value = 'success'
+    // 汇总读取失败不改变已提交成功的结果，后续自动刷新会继续确认。
+    try {
+      sessionInfo.value = await getSessionInfo(sessionId.value)
+      showCompletion(sessionInfo.value)
+    } catch { /* 保留本人的提交结果。 */ }
   } catch (e) {
     failedMsg.value = e instanceof Error ? e.message : '提交失败，请稍后重试'
     pageState.value = 'failed'
@@ -601,7 +595,7 @@ async function handleSubmit(): Promise<void> {
   lastPayload.value = {
     recordId: currentRecordId.value,
     signatureData: dataUrl,
-    signerPhone: verifiedSigner.value?.phone || phoneInput.value || undefined,
+
     signerId: verifiedSigner.value?.signerId || currentSignerId.value || undefined,
     signerName: verifiedSigner.value?.name || sessionData.value?.currentSigner?.name || '签字人',
   }
@@ -677,6 +671,7 @@ function viewReceipt(): void {
 }
 
 function handleRetry(): void {
+  if (!sessionInfo.value) { init(); return }
   if (verifiedSigner.value) {
     pageState.value = 'records'
   } else {
@@ -693,35 +688,47 @@ function formatTime(time: string): string {
 }
 
 // ========== 初始化 ==========
-function init(): void {
+async function init(): Promise<void> {
+  setAuthToken('')
   parseRoute()
-  if (!sessionId.value) {
-    errorMsg.value = '无效的链接'
-    pageState.value = 'error'
-    return
-  }
-
-  // 如果有 signerId 和 recordId (直接链接), 需要先验证
-  if (currentSignerId.value && currentRecordId.value) {
-    pageState.value = 'verify'
-  } else {
-    pageState.value = 'verify'
-  }
-
-  // 拉取会话信息，用于在验证页展示当前签字人
-  loadSessionInfo()
+  if (!sessionId.value) { errorMsg.value = '无效的链接'; pageState.value = 'error'; return }
+  try {
+    sessionInfo.value = await getSessionInfo(sessionId.value)
+    if (showCompletion(sessionInfo.value)) return
+    if (sessionInfo.value.verifyIdentity) {
+      selectedSignerId.value = sessionInfo.value.signers.length === 1 ? sessionInfo.value.signers[0].id : ''
+      pageState.value = 'verify'
+    } else {
+      const result = await verifyPhone(sessionId.value, '', '')
+      if (!result.signer) throw new Error('无法读取签字人')
+      verifiedSigner.value = result.signer
+      currentSignerId.value = result.signer.signerId
+      currentRecordId.value = currentRecordId.value || result.signer.records[0]?.recordId || ''
+      if (currentRecordId.value) await loadRecordData()
+      else pageState.value = 'records'
+    }
+  } catch(e) { errorMsg.value = e instanceof Error ? e.message : '加载失败'; pageState.value = 'error' }
 }
 
+let progressTimer: ReturnType<typeof setInterval> | undefined
 onMounted(() => {
   init()
+  progressTimer = setInterval(updateLiveProgress, 8000)
+  document.addEventListener('visibilitychange', updateLiveProgress)
 })
 
 onBeforeUnmount(() => {
   if (toastTimer) clearTimeout(toastTimer)
+  if (progressTimer) clearInterval(progressTimer)
+  document.removeEventListener('visibilitychange', updateLiveProgress)
 })
 </script>
 
 <style scoped>
+.signer-status-item{flex-wrap:wrap}
+.completed-signature{flex-basis:100%;padding-top:10px}
+.completed-signature img{display:block;width:100%;max-width:240px;height:90px;object-fit:contain;background:#f5f6f8;border-radius:6px}
+.completed-signature small{display:block;margin-top:6px;color:#8f959e;font-size:12px}
 /* ========== 根容器 ========== */
 .h5-app {
   position: relative;

@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
+    "test": "npm run build && node --test tests/*.test.cjs",
     "start": "node dist/packages/server/src/index.js"
   },
   "dependencies": {

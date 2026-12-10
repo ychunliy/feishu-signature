@@ -147,6 +147,27 @@ const config = {
                   if (!devServer || !devServer.app) {
                       throw new Error("webpack-dev-server is not defined");
                   }
+                  // The bundled CLI uses path.join for URL matching, which produces
+                  // backslashes on Windows and leaves the host's config request open.
+                  const fs = require("fs");
+                  const app = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../../app.json"), "utf8"));
+                  const block = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../block.json"), "utf8"));
+                  middlewares.unshift({
+                      name: "bitable-debug-config",
+                      middleware: (req, res, next) => {
+                          const pathname = req.url.split("?")[0];
+                          res.setHeader("X-Esign-Widget", "local-debug");
+                          if (pathname === "/block/project.config.json") {
+                              res.setHeader("Access-Control-Allow-Origin", "*");
+                              return res.json({ appid: app.appId, projectname: block.projectName, blocks: ["index"] });
+                          }
+                          if (pathname === "/block/index.json") {
+                              res.setHeader("Access-Control-Allow-Origin", "*");
+                              return res.json({ blockTypeID: block.blockTypeID, blockRenderType: "offlineWeb" });
+                          }
+                          next();
+                      },
+                  });
                   middlewares.push(opdevMiddleware(devServer));
                   return middlewares;
               },

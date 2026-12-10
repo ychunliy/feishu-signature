@@ -1,553 +1,143 @@
 <template>
   <div class="form-config">
-    <!-- 确认单名称 -->
-    <div class="card">
-      <div class="card-title">确认单名称<span class="required-mark">*</span></div>
-      <input
-        :value="formName"
-        type="text"
-        class="text-input"
-        placeholder="请输入确认单名称"
-        maxlength="50"
-        @input="emit('update:formName', ($event.target as HTMLInputElement).value)"
-      />
-    </div>
-
-    <!-- 签字模式 -->
-    <div class="card">
-      <div class="card-title">签字模式</div>
-      <div class="mode-buttons">
-        <button
-          class="mode-btn"
-          :class="{ active: signMode === 'single' }"
-          @click="emit('update:signMode', 'single')"
-        >
-          <svg viewBox="0 0 24 24" width="18" height="18" class="mode-icon">
-            <circle cx="12" cy="8" r="3.5" fill="none" stroke="currentColor" stroke-width="1.8" />
-            <path d="M5 20c0-3.5 3-6 7-6s7 2.5 7 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-          </svg>
-          <span>单人签字</span>
-        </button>
-        <button
-          class="mode-btn"
-          :class="{ active: signMode === 'multi' }"
-          @click="emit('update:signMode', 'multi')"
-        >
-          <svg viewBox="0 0 24 24" width="18" height="18" class="mode-icon">
-            <circle cx="8" cy="9" r="3" fill="none" stroke="currentColor" stroke-width="1.8" />
-            <circle cx="16" cy="9" r="3" fill="none" stroke="currentColor" stroke-width="1.8" />
-            <path d="M3 19c0-2.5 2.2-4.5 5-4.5s5 2 5 4.5M11 19c0-2.5 2.2-4.5 5-4.5s5 2 5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-          </svg>
-          <span>会签（多人）</span>
+    <section class="card">
+      <h3>确认单名称</h3>
+      <input :value="formName" aria-label="确认单名称" placeholder="请输入确认单名称" maxlength="100" @input="emit('update:formName', ($event.target as HTMLInputElement).value)" />
+    </section>
+    <section class="card">
+      <h3>签字方式</h3>
+      <div class="modes">
+        <button v-for="mode in modes" :key="mode.key" type="button" :class="{ active: selectedMode === mode.key }" :aria-pressed="selectedMode === mode.key" @click="chooseMode(mode.key)">
+          <strong>{{ mode.title }}</strong><small>{{ mode.desc }}</small>
         </button>
       </div>
-      <p v-if="signMode === 'multi'" class="mode-tip">
-        会签模式：所有签字人独立签字，谁签完即回写到表格，无需等待全部签完
-      </p>
-    </div>
-
-    <!-- 指定签字人（仅单人签字） -->
-    <div v-if="signMode === 'single'" class="card">
-      <div class="card-title">指定签字人</div>
-      <select
-        :value="selectedRecordId"
-        class="select-input"
-        @change="emit('update:selectedRecordId', ($event.target as HTMLSelectElement).value)"
-      >
-        <option value="">请选择签字人</option>
-        <option v-for="opt in recordOptions" :key="opt.recordId" :value="opt.recordId">
-          {{ opt.label }}
-        </option>
-      </select>
-      <p v-if="recordOptions.length === 0" class="field-hint warn">
-        未读取到表格记录，请确认当前数据表中已有数据
-      </p>
-    </div>
-
-    <!-- 验证身份 -->
-    <div class="card">
-      <label class="option-item" @click.stop>
-        <input
-          type="checkbox"
-          :checked="verifyIdentity"
-          class="checkbox-input"
-          disabled
-          @change="emit('update:verifyIdentity', ($event.target as HTMLInputElement).checked)"
-        />
-        <span class="checkbox-box">
-          <svg
-            v-if="verifyIdentity"
-            viewBox="0 0 24 24"
-            width="12"
-            height="12"
-            class="check-svg"
-          >
-            <path
-              d="M5 12.5L10 17L19 7"
-              fill="none"
-              stroke="#fff"
-              stroke-width="3"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
-        </span>
-        <span class="option-content">
-          <span class="option-label">身份验证（字段匹配，免费）<span class="required-mark">*</span></span>
-          <span class="option-desc">签字人填写与表格中选中字段一致的内容后即可签字，无需短信费用</span>
-        </span>
-      </label>
-
-      <!-- 验证字段选择 -->
-      <div v-if="verifyIdentity" class="sub-config">
-        <label class="input-label">选择验证字段</label>
-        <select
-          :value="phoneField"
-          class="select-input"
-          @change="emit('update:phoneField', ($event.target as HTMLSelectElement).value)"
-        >
-          <option value="">请选择验证字段</option>
-          <option v-for="field in availableFields" :key="field.id" :value="field.name">
-            {{ field.name }}
-          </option>
+    </section>
+    <section v-if="signMode === 'single'" class="card">
+      <h3>待签字记录</h3>
+      <label>选择记录
+        <select :value="selectedRecordId" aria-label="待签字记录" @change="emit('update:selectedRecordId', ($event.target as HTMLSelectElement).value)">
+          <option value="">请选择要签字确认的一条记录</option>
+          <option v-for="r in recordOptions" :key="r.recordId" :value="r.recordId">{{ r.label }}</option>
         </select>
-      </div>
-    </div>
-
-    <!-- 回写字段配置 -->
-    <div class="card">
-      <div class="card-title">回写字段配置</div>
-      <p class="callout">
-        请务必先在多维表格中新建两个字段：文本「<strong>签字状态</strong>」、附件「<strong>签名图片</strong>」；缺少任一字段，签字结果将无法回写。
-      </p>
-    </div>
-
-    <!-- 签字人列表（多人模式，自动读取表格） -->
-    <div v-if="signMode === 'multi'" class="card">
-      <div class="card-title">
-        签字人（来自表格）
-        <span class="signer-count">（{{ recordOptions.length }}人）</span>
-      </div>
-
-      <p v-if="recordOptions.length === 0" class="field-hint warn">
-        未读取到表格记录，请确认当前数据表中已有数据
-      </p>
-
-      <div v-else class="signer-list">
-        <div
-          v-for="(opt, index) in recordOptions"
-          :key="opt.recordId"
-          class="signer-item"
-        >
-          <div class="signer-index">{{ index + 1 }}</div>
-          <div class="signer-readonly-info">
-            <span class="signer-name-text">{{ opt.label }}</span>
-            <span class="signer-phone-text" :class="{ 'phone-missing': !opt.phone }">
-              {{ opt.phone || '未填写手机号' }}
-            </span>
+      </label>
+      <p>签字人确认这条记录的内容，签名保存到这条记录。</p>
+    </section>
+    <section v-if="signMode !== 'single'" class="card">
+      <h3>表格签字人（每行一人）</h3>
+      <label>姓名列
+        <select :value="rowNameField" aria-label="表格姓名列" @change="emit('update:rowNameField', ($event.target as HTMLSelectElement).value)">
+          <option value="">请选择姓名列</option><option v-for="f in availableFields.filter(f => [1,3].includes(f.type))" :key="f.id" :value="f.name">{{ f.name }}</option>
+        </select>
+      </label>
+      <label>手机号列
+        <select :value="rowPhoneField" aria-label="表格手机号列" @change="emit('update:rowPhoneField', ($event.target as HTMLSelectElement).value)">
+          <option value="">请选择手机号列</option><option v-for="f in availableFields.filter(f => [1,13].includes(f.type))" :key="f.id" :value="f.name">{{ f.name }}</option>
+        </select>
+      </label>
+      <p>自动读取当前数据表的所有行，每行对应一位独立签字人，最多1000行，默认全选，可勾选本次参与的人。{{ signMode === 'sequential' ? '勾选的人按姓名拼音依次签字，前一位签完后，下一位才能签。' : '名单按姓名拼音排列，各人可独立签字。' }}仅勾选的人参与本次签字，每人只查看和签署自己的记录。手机号与本行预留号码核对，不发送短信。重新读取名单后恢复全选。</p>
+      <button type="button" :disabled="rowLoading" @click="emit('reload-rows')">{{ rowLoading ? '正在读取…' : '重新读取表格名单' }}</button>
+      <p v-if="rowError" role="alert">{{ rowError }}</p>
+      <p v-else-if="rowLoading">正在核对表格姓名和手机号…</p>
+      <template v-else>
+        <p>已读取 {{ rowSigners.length }} 位签字人</p>
+        <div v-if="rowSigners.length" class="selection-toolbar">
+          <label class="row-choice">
+            <input type="checkbox" aria-label="全选签字人" :checked="allRowsSelected" :indeterminate="rowSignerIds.length > 0 && !allRowsSelected" @change="emit('update:rowSignerIds', ($event.target as HTMLInputElement).checked ? rowSigners.map(s => s.id) : [])" />
+            <span>全选</span>
+          </label>
+          <span>已勾选 {{ rowSignerIds.length }} / {{ rowSigners.length }} 人</span>
+        </div>
+        <label v-for="(signer,index) in rowSigners" :key="signer.id" class="signer-card row-choice" :class="{ 'row-selected': rowSignerIds.includes(signer.id) }">
+          <input type="checkbox" :aria-label="`选择签字人：${signer.name}`" :checked="rowSignerIds.includes(signer.id)" @change="toggleRow(signer.id, ($event.target as HTMLInputElement).checked)" />
+          <span>{{ index + 1 }}. {{ signer.name }}　{{ signer.maskedPhone }}</span>
+        </label>
+        <p v-if="rowSigners.length && !rowSignerIds.length" role="alert">请至少勾选一位签字人</p>
+      </template>
+    </section>
+    <section v-else class="card">
+      <h3>签字人列表 <span class="count">（{{ signers.length }}人）</span></h3>
+      <div class="signer-list">
+        <div v-for="(signer, index) in signers" :key="signer.id" class="signer-card">
+          <span class="signer-number">{{ index + 1 }}</span>
+          <div class="signer-inputs">
+            <label>签字人姓名{{ verifyIdentity ? '' : '（选填）' }}
+              <input :value="signer.name" :aria-label="`签字人${index + 1}姓名`" placeholder="请输入签字人姓名" maxlength="100" @input="editSigner(index, 'name', ($event.target as HTMLInputElement).value)" />
+            </label>
+            <label v-if="verifyIdentity">手机号（必填，用于核对）
+              <input type="tel" :value="signer.phone || ''" :aria-label="`签字人${index + 1}手机号`" placeholder="请输入完整11位手机号" maxlength="24" autocomplete="off" @input="editSigner(index, 'phone', ($event.target as HTMLInputElement).value)" />
+            </label>
           </div>
         </div>
       </div>
-
-      <p v-if="missingPhoneCount > 0" class="field-hint warn">
-        有 {{ missingPhoneCount }} 行记录未填写手机号，补齐后才能创建
-      </p>
-    </div>
-
-    <!-- 单人模式提示 -->
-    <div v-else class="card mode-hint-card">
-      <svg viewBox="0 0 24 24" width="20" height="20" class="hint-icon">
-        <circle cx="12" cy="12" r="9" fill="none" stroke="#3370ff" stroke-width="1.8" />
-        <path d="M12 8v4M12 16h.01" stroke="#3370ff" stroke-width="1.8" stroke-linecap="round" />
-      </svg>
-      <span class="hint-text">单人签字模式下，所有记录由同一人完成签字确认</span>
-    </div>
+      <p v-if="verifyIdentity">签字时选择本人姓名，输入与这里一致的完整手机号。不发送短信。</p>
+      <p v-else>打开签字链接即可签字，不需要手机号。</p>
+    </section>
+    <section class="card">
+      <h3>回写到多维表格</h3>
+      <label>签字状态列
+        <select :value="statusField" aria-label="签字状态列" @change="emit('update:statusField', ($event.target as HTMLSelectElement).value)">
+          <option value="">请选择文本、单选或复选框列</option><option v-for="f in availableFields.filter(f => [1,3,7].includes(f.type))" :key="f.id" :value="f.name">{{ f.name }}</option>
+        </select>
+      </label>
+      <label>签名图片列
+        <select :value="signatureField" aria-label="签名图片列" @change="emit('update:signatureField', ($event.target as HTMLSelectElement).value)">
+          <option value="">请选择附件列</option><option v-for="f in availableFields.filter(f => f.type === 17)" :key="f.id" :value="f.name">{{ f.name }}</option>
+        </select>
+      </label>
+      <p>状态支持文本、单选和复选框，签名图片请选择附件列。{{ signMode === 'single' ? '签完写入「已签」并追加签名图片。' : '每人签完，立即在本人那一行写入「已签」并追加签名图片；复选框立即勾选，无需等全员完成。' }}</p>
+    </section>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { SignMode, FieldConfig } from '@shared/types'
-
+import type { SignMode, Signer, FieldConfig } from '@shared/types'
 const props = defineProps<{
-  /** 确认单名称 */
-  formName: string
-  /** 签字模式 */
-  signMode: SignMode
-  /** 是否验证身份 */
-  verifyIdentity: boolean
-  /** 可选字段列表 (用于手机号字段选择) */
-  availableFields: FieldConfig[]
-  /** 手机号字段名 */
-  phoneField: string
-  /** 表格记录：单人模式用于选择签字人，会签模式即签字人列表 */
-  recordOptions: { recordId: string; label: string; phone: string }[]
-  /** 当前选中的记录 ID */
-  selectedRecordId: string
+  formName: string; signMode: SignMode; verifyIdentity: boolean; signers: Signer[]
+  statusField: string; signatureField: string; selectedRecordId: string
+  recordOptions: { recordId: string; label: string }[]; availableFields: FieldConfig[]
+  rowNameField: string; rowPhoneField: string; rowSigners: Signer[]; rowLoading: boolean; rowError: string
+  rowSignerIds: string[]
 }>()
-
 const emit = defineEmits<{
-  (e: 'update:formName', value: string): void
-  (e: 'update:signMode', value: SignMode): void
-  (e: 'update:verifyIdentity', value: boolean): void
-  (e: 'update:phoneField', value: string): void
-  (e: 'update:selectedRecordId', value: string): void
+  (e: 'update:formName', v: string): void
+  (e: 'update:signMode', v: SignMode): void
+  (e: 'update:verifyIdentity', v: boolean): void
+  (e: 'update:signers', v: Signer[]): void
+  (e: 'update:statusField', v: string): void
+  (e: 'update:signatureField', v: string): void
+  (e: 'update:selectedRecordId', v: string): void
+  (e: 'update:rowNameField', v: string): void
+  (e: 'update:rowPhoneField', v: string): void
+  (e: 'reload-rows'): void
+  (e: 'update:rowSignerIds', v: string[]): void
 }>()
-
-/** 未填写手机号的记录数（会签模式必须有手机号） */
-const missingPhoneCount = computed(
-  () => props.recordOptions.filter((o) => !o.phone).length
-)
+const modes = [
+  { key: 'plain', title: '单人签字', desc: '打开即可签字' },
+  { key: 'single', title: '单人签字 · 手机号核对', desc: '输入预留手机号后签字' },
+  { key: 'multi', title: '多人会签', desc: '每行一人，签完立即回写本行' },
+  { key: 'sequential', title: '逐级签字', desc: '每行一人，按顺序签字' },
+]
+const selectedMode = computed(() => props.signMode === 'single' && !props.verifyIdentity ? 'plain' : props.signMode)
+const allRowsSelected = computed(() => props.rowSigners.length > 0 && props.rowSigners.every(s => props.rowSignerIds.includes(s.id)))
+function toggleRow(id: string, checked: boolean): void {
+  const chosen = new Set(props.rowSignerIds)
+  if (checked) chosen.add(id)
+  else chosen.delete(id)
+  emit('update:rowSignerIds', props.rowSigners.filter(s => chosen.has(s.id)).map(s => s.id))
+}
+function newSigner(): Signer { return { id: crypto.randomUUID(), name: '', phone: '' } }
+function chooseMode(key: string) {
+  const single = key === 'plain' || key === 'single'
+  emit('update:signMode', single ? 'single' : key as SignMode)
+  emit('update:verifyIdentity', key !== 'plain')
+  if (single && props.signers.length !== 1) emit('update:signers', props.signers.slice(0, 1))
+  if (!props.signers.length) emit('update:signers', [newSigner()])
+}
+function editSigner(index: number, key: 'name' | 'phone', value: string) { emit('update:signers', props.signers.map((s, i) => i === index ? { ...s, [key]: value } : s)) }
 </script>
 
 <style scoped>
-.form-config {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.card {
-  background: #fff;
-  border-radius: 12px;
-  padding: 18px 16px;
-  border: 1px solid #eef0f3;
-  box-shadow: 0 1px 2px rgba(31, 35, 41, 0.03),
-    0 12px 26px -20px rgba(31, 35, 41, 0.35);
-  transition: border-color 0.2s ease, box-shadow 0.2s ease;
-}
-
-.card:hover {
-  border-color: #e6eaf2;
-  box-shadow: 0 2px 4px rgba(31, 35, 41, 0.03),
-    0 16px 30px -20px rgba(31, 35, 41, 0.4);
-}
-
-.card-title {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 15px;
-  font-weight: 600;
-  color: #1f2329;
-  letter-spacing: 0.2px;
-  margin-bottom: 12px;
-}
-
-.card-title::before {
-  content: '';
-  flex-shrink: 0;
-  width: 3px;
-  height: 14px;
-  border-radius: 2px;
-  background: linear-gradient(180deg, #6f9bff, #3370ff);
-}
-
-.signer-count {
-  font-size: 13px;
-  font-weight: 400;
-  color: #8f959e;
-}
-
-/* 输入框 */
-.text-input {
-  width: 100%;
-  height: 40px;
-  padding: 0 12px;
-  background: #fff;
-  border: 1px solid #dfe2e8;
-  border-radius: 8px;
-  font-size: 14px;
-  color: #1f2329;
-  transition: border-color 0.2s, box-shadow 0.2s, background 0.2s;
-}
-
-.text-input::placeholder {
-  color: #b8bcc4;
-}
-
-.text-input:hover {
-  border-color: #c6ccd6;
-}
-
-.text-input:focus {
-  background: #fff;
-  border-color: #3370ff;
-  box-shadow: 0 0 0 3px rgba(51, 112, 255, 0.12);
-}
-
-/* 下拉选择 */
-.select-input {
-  width: 100%;
-  height: 40px;
-  padding: 0 12px;
-  background-color: #fff;
-  border-radius: 8px;
-  font-size: 14px;
-  color: #1f2329;
-  border: 1px solid #dfe2e8;
-  outline: none;
-  appearance: none;
-  cursor: pointer;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238f959e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 12px center;
-  padding-right: 32px;
-  transition: border-color 0.2s, box-shadow 0.2s;
-}
-
-.select-input:hover {
-  border-color: #c6ccd6;
-}
-
-.select-input:focus {
-  border-color: #3370ff;
-  box-shadow: 0 0 0 3px rgba(51, 112, 255, 0.12);
-}
-
-/* 签字模式按钮 */
-.mode-buttons {
-  display: flex;
-  gap: 12px;
-}
-
-.mode-btn {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 7px;
-  padding: 16px 8px;
-  background: #fff;
-  border: 1.5px solid #e5e6eb;
-  border-radius: 10px;
-  font-size: 14px;
-  font-weight: 500;
-  color: #4e5969;
-  transition: all 0.2s;
-}
-
-.mode-btn:hover {
-  border-color: #c9d4ff;
-  background: #f8faff;
-  color: #3370ff;
-}
-
-.mode-btn:active {
-  transform: scale(0.98);
-}
-
-.mode-btn.active {
-  border-color: #3370ff;
-  background: linear-gradient(180deg, #f5f8ff, #eaf1ff);
-  color: #3370ff;
-  box-shadow: 0 4px 12px -6px rgba(51, 112, 255, 0.55);
-}
-
-.mode-icon {
-  flex-shrink: 0;
-}
-
-.mode-tip {
-  margin-top: 10px;
-  font-size: 12px;
-  color: #8f959e;
-  line-height: 1.5;
-}
-
-/* 复选框选项 */
-.option-item {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  cursor: pointer;
-}
-
-.checkbox-input {
-  position: absolute;
-  opacity: 0;
-  width: 0;
-  height: 0;
-}
-
-.checkbox-box {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 5px;
-  border: 1.5px solid #d0d4dc;
-  background: #fff;
-  transition: all 0.2s;
-  flex-shrink: 0;
-  margin-top: 1px;
-}
-
-.checkbox-input:checked + .checkbox-box {
-  background: linear-gradient(135deg, #4e83fd, #3370ff);
-  border-color: #3370ff;
-  box-shadow: 0 2px 6px -2px rgba(51, 112, 255, 0.65);
-}
-
-.check-svg {
-  display: block;
-}
-
-.option-content {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.option-label {
-  font-size: 14px;
-  font-weight: 500;
-  color: #1f2329;
-}
-
-.option-desc {
-  font-size: 12px;
-  color: #646a73;
-  line-height: 1.5;
-}
-
-/* 子配置区域 */
-.sub-config {
-  margin-top: 14px;
-  padding-top: 14px;
-  border-top: 1px dashed #ebedf2;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.callout {
-  font-size: 13px;
-  color: #1f2329;
-  line-height: 1.7;
-  padding: 10px 12px;
-  background: #f5f8ff;
-  border: 1px solid #e5edff;
-  border-left: 3px solid #3370ff;
-  border-radius: 6px;
-}
-
-.callout strong {
-  color: #245bdb;
-  font-weight: 600;
-}
-
-.input-label {
-  font-size: 12px;
-  font-weight: 500;
-  color: #646a73;
-}
-
-.field-hint {
-  font-size: 12px;
-  color: #4e5969;
-  line-height: 1.6;
-  margin-top: 6px;
-  padding: 7px 10px;
-  background: #f5f7fa;
-  border-left: 3px solid #3370ff;
-  border-radius: 0 6px 6px 0;
-}
-
-.field-hint.warn {
-  color: #d25f00;
-  background: #fff7e8;
-  border-left-color: #ff7d00;
-}
-
-.required-mark {
-  color: #f53f3f;
-  margin-left: 2px;
-}
-
-/* 签字人列表 */
-.signer-list {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.signer-item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 12px;
-  background: #f8f9fb;
-  border: 1px solid #eef0f3;
-  border-radius: 10px;
-  transition: border-color 0.2s, background 0.2s;
-}
-
-.signer-item:hover {
-  background: #fff;
-  border-color: #dfe6f5;
-}
-
-.signer-index {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  background: linear-gradient(135deg, #4e83fd, #3370ff);
-  color: #fff;
-  font-size: 12px;
-  font-weight: 600;
-  flex-shrink: 0;
-  box-shadow: 0 2px 6px -2px rgba(51, 112, 255, 0.7);
-}
-
-.signer-readonly-info {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-width: 0;
-}
-
-.signer-name-text {
-  font-size: 14px;
-  font-weight: 500;
-  color: #1f2329;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.signer-phone-text {
-  font-size: 13px;
-  color: #8f959e;
-  flex-shrink: 0;
-}
-
-.signer-phone-text.phone-missing {
-  color: #d25f00;
-}
-
-/* 单人模式提示 */
-.mode-hint-card {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  background: linear-gradient(180deg, #f8faff, #f3f7ff);
-  border-color: #e5edff;
-}
-
-.hint-icon {
-  flex-shrink: 0;
-}
-
-.hint-text {
-  font-size: 13px;
-  color: #4e5969;
-  line-height: 1.5;
-}
+.selection-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:13px;color:#707887}.row-choice{align-items:center;cursor:pointer;color:#1f2329}.row-choice input[type=checkbox]{display:inline-block;flex-shrink:0;width:18px;height:18px;margin:0;accent-color:#3370ff}.selection-toolbar .row-choice{display:flex;gap:8px}.row-choice.row-selected{background:#edf3ff}
+.form-config{display:flex;flex-direction:column;gap:14px}.card{padding:18px;background:#fff;border:1px solid #e5e7eb;border-radius:12px}h3{font-size:15px;margin:0 0 12px;color:#1f2329}.count{color:#7c91b5;font-size:13px;font-weight:400}input,select{box-sizing:border-box;width:100%;min-width:0;padding:10px;border:1px solid #d5d9e0;border-radius:8px;background:#fff;font:inherit;color:#1f2329}input:focus,select:focus{outline:2px solid #b4caff;outline-offset:1px}.modes{display:grid;grid-template-columns:1fr 1fr;gap:10px}.modes button{min-width:0}button{padding:12px;border:1px solid #d5d9e0;border-radius:8px;background:#fff;cursor:pointer;text-align:left}button.active{border-color:#3370ff;background:#edf3ff;color:#245bdb}button:disabled{opacity:.5;cursor:default}small{display:block;margin-top:6px;color:#707887;font-size:12px;line-height:1.5}p{font-size:13px;color:#707887;line-height:1.7}label{display:block;margin:12px 0;font-size:13px;color:#7b8798}input,select{display:block;margin-top:8px}input::placeholder{color:#a8b2c0}.signer-list{display:flex;flex-direction:column;gap:12px}.signer-card{display:flex;align-items:flex-start;position:relative;gap:10px;padding:14px 12px;background:#f6f7f9;border-radius:9px}.signer-number{display:grid;place-items:center;flex-shrink:0;width:23px;height:23px;margin-top:2px;border-radius:50%;background:#3370ff;color:#fff;font-size:13px}.signer-inputs{flex:1;min-width:0;padding-right:18px}.signer-inputs label{margin:0 0 14px}.signer-inputs label:last-child{margin-bottom:0}.signer-inputs input{background:transparent;border-color:transparent;padding-left:8px}.signer-inputs input:focus{background:#fff;border-color:#b4caff}.remove{position:absolute;right:8px;top:12px;border:0;padding:2px 6px;color:#8f959e;font-size:20px}.add{border:0;color:#3370ff;padding:16px 0 4px;font-size:14px}.order{padding:10px;background:#edf3ff;border-radius:8px;color:#245bdb;overflow-wrap:anywhere}@media(max-width:350px){.modes{grid-template-columns:1fr}.card{padding:14px}}
 </style>

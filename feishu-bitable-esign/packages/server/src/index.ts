@@ -19,6 +19,7 @@ import './db';
 
 import sessionsRouter from './routes/sessions';
 import signRouter from './routes/sign';
+import { PUBLIC_URL } from './services/public-url';
 
 const app = express();
 const PORT = parseInt(process.env.PORT || '3001', 10);
@@ -93,6 +94,8 @@ app.use('/api/sign', signRouter);
 app.get('/health', (_req, res) => {
   res.json({
     status: 'ok',
+    version: '2026-12-10-row-signers',
+    publicUrl: PUBLIC_URL,
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
   });
