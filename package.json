@@ -1,0 +1,15 @@
+{
+  "name": "feishu-signature-publish",
+  "version": "1.0.0",
+  "private": true,
+  "description": "飞书电子签名侧边栏插件的仓库根目录构建入口",
+  "engines": {
+    "node": ">=18",
+    "npm": ">=9"
+  },
+  "scripts": {
+    "postinstall": "node scripts/publish-plugin.cjs install",
+    "build": "node scripts/publish-plugin.cjs build",
+    "build:widget": "npm run build"
+  }
+}
