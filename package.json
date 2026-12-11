@@ -2,6 +2,7 @@
   "name": "feishu-signature-publish",
   "version": "1.0.0",
   "private": true,
+  "output": "dist",
   "description": "飞书电子签名侧边栏插件的仓库根目录构建入口",
   "engines": {
     "node": ">=18",

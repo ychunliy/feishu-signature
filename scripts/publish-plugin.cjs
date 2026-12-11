@@ -3,11 +3,12 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
 const root = path.resolve(__dirname, '..');
-const widget = path.join(root, 'esign-app', 'widget');
+const project = path.join(root, 'feishu-bitable-esign');
+const widget = path.join(project, 'packages', 'widget');
 const source = path.join(widget, 'dist');
 const output = path.join(root, 'dist');
 
-function runNpm(args) {
+function runNpm(args, env = {}) {
   // npm supplies its CLI path on Windows and Linux. Avoid shell-specific commands.
   const cli = process.env.npm_execpath;
   if (!cli || !fs.existsSync(cli)) {
@@ -15,7 +16,7 @@ function runNpm(args) {
   }
   const result = spawnSync(process.execPath, [cli, ...args], {
     cwd: root,
-    env: process.env,
+    env: { ...process.env, ...env },
     stdio: 'inherit',
   });
   if (result.error) throw result.error;
@@ -25,17 +26,8 @@ function runNpm(args) {
 }
 
 function validateBuild(directory) {
-  for (const file of ['index.html', 'index.json', 'project.config.json']) {
-    if (!fs.statSync(path.join(directory, file)).isFile()) {
-      throw new Error(`缺少插件构建文件：${file}`);
-    }
-  }
-  const project = JSON.parse(fs.readFileSync(path.join(directory, 'project.config.json'), 'utf8'));
-  const block = JSON.parse(fs.readFileSync(path.join(directory, 'index.json'), 'utf8'));
-  const app = JSON.parse(fs.readFileSync(path.join(root, 'esign-app', 'app.json'), 'utf8'));
-  const manifest = JSON.parse(fs.readFileSync(path.join(widget, 'block.json'), 'utf8'));
-  if (project.appid !== app.appId || block.blockTypeID !== manifest.blockTypeID) {
-    throw new Error('构建产物与原应用/插件标识不一致，停止发布构建。');
+  if (!fs.statSync(path.join(directory, 'index.html')).isFile()) {
+    throw new Error('缺少侧边栏插件入口：index.html');
   }
   const html = fs.readFileSync(path.join(directory, 'index.html'), 'utf8');
   const assets = [...html.matchAll(/(?:src|href)=["']([^"']+\.(?:js|css)(?:\?[^"']*)?)["']/g)];
@@ -50,18 +42,26 @@ function validateBuild(directory) {
 
 try {
   if (process.argv[2] === 'install') {
-    // Keep the existing widget lockfile and dependency location. Dev dependencies
-    // contain the bundler and must be installed even when NODE_ENV=production.
-    runNpm(['ci', '--prefix', widget, '--include=dev', '--no-audit', '--no-fund']);
+    // Install the sidebar workspace using its existing lockfile. Build tools
+    // are needed even when the publishing platform sets NODE_ENV=production.
+    runNpm(['ci', '--prefix', project, '--workspace=packages/widget', '--include=dev', '--no-audit', '--no-fund']);
   } else if (process.argv[2] === 'build') {
-    runNpm(['run', 'build', '--prefix', widget]);
+    // Local preview overrides must not leak localhost into committed assets.
+    const productionEnv = fs.readFileSync(path.join(widget, '.env.production'), 'utf8');
+    const configuredUrl = productionEnv.match(/^VITE_API_BASE_URL=(.+)$/m)?.[1].trim();
+    const apiUrl = process.env.VITE_API_BASE_URL || configuredUrl;
+    const parsedUrl = new URL(apiUrl);
+    if (parsedUrl.protocol !== 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(parsedUrl.hostname)) {
+      throw new Error('商品构建需要公网 HTTPS 后端地址。');
+    }
+    runNpm(['run', 'build', '--prefix', project, '--workspace=packages/widget'], { VITE_API_BASE_URL: apiUrl });
     validateBuild(source);
     // Only replace this root-level generated directory after a successful build.
-    // The widget's own dist and the server/H5 projects keep their original paths.
+    // The sidebar workspace retains its own dist for the existing server deploy.
     fs.rmSync(output, { recursive: true, force: true });
     fs.cpSync(source, output, { recursive: true });
     validateBuild(output);
-    console.log('发布构建完成：dist/index.html（原 App ID、Block ID 保持一致）');
+    console.log('侧边栏商品构建完成：dist/index.html');
   } else {
     throw new Error('未知操作，请使用 npm install / npm ci / npm run build。');
   }
