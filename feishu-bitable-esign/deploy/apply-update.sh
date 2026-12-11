@@ -19,6 +19,7 @@ mkdir -p "$BACKUP"
 chmod 700 "$BACKUP"
 echo "备份目录：$BACKUP"
 pm2 describe esign >/dev/null
+pm2 jlist | node -e 'const fs=require("fs"),path=require("path"); const apps=JSON.parse(fs.readFileSync(0,"utf8")); const app=apps.find(a=>a.name==="esign"); if(!app || path.resolve(app.pm2_env.pm_cwd)!==path.resolve(process.argv[1],"packages/server")) { console.error("esign 的运行目录与更新目标不一致，请先核对 PM2 配置"); process.exit(1); }' "$TARGET"
 pm2 stop esign
 restart_on_error() {
   echo "更新未完成，正在恢复备份。备份位于 $BACKUP"
@@ -42,6 +43,19 @@ for part in packages/server/dist packages/h5/dist packages/widget/dist; do
   mv "$TARGET/$part" "$BACKUP/$(echo "$part" | tr / _)"
   cp -a "$SOURCE/$part" "$TARGET/$part"
 done
+# Keep existing public help/legal pages when this release does not replace them.
+for part in h5 widget; do
+  saved="$BACKUP/packages_${part}_dist"
+  while IFS= read -r -d '' page; do
+    relative="${page#"$saved/"}"
+    [[ "$relative" == 'index.html' ]] && continue
+    destination="$TARGET/packages/$part/dist/$relative"
+    if [[ ! -e "$destination" ]]; then
+      mkdir -p "$(dirname "$destination")"
+      cp -a "$page" "$destination"
+    fi
+  done < <(find "$saved" -type f -name '*.html' -print0)
+done
 cp -a "$SOURCE/packages/server/src/." "$TARGET/packages/server/src/"
 cp -a "$SOURCE/packages/h5/src/." "$TARGET/packages/h5/src/"
 cp -a "$SOURCE/packages/widget/src/." "$TARGET/packages/widget/src/"
@@ -53,6 +67,15 @@ node "$TARGET/deploy/set-public-url.cjs" "$TARGET/packages/server/.env"
 cd "$TARGET"
 node deploy/check-live.cjs --local
 pm2 startOrRestart deploy/ecosystem.config.js --update-env
+ready=0
+for attempt in {1..15}; do
+  if curl --fail --silent --max-time 2 http://127.0.0.1:3001/health | node -e 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>{try{const h=JSON.parse(s);if(h.status!=="ok"||h.version!=="2026-12-10-row-signers")process.exitCode=1;}catch{process.exitCode=1;}})'; then
+    ready=1
+    break
+  fi
+  sleep 1
+done
+[[ "$ready" == 1 ]] || { echo '更新后的服务未通过启动检查'; false; }
 pm2 save
 trap - ERR
 echo '服务已更新，开始验证公网和飞书读取权限。'

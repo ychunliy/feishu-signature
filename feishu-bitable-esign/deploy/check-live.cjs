@@ -32,10 +32,10 @@ async function main() {
   await json(prefix + '/records?page_size=1', { headers });
   console.log('签字测试表：字段和记录读取通过');
   const items = fields.data.items;
-  if (!items.some(f => f.field_name === '签字状态' && f.type === 1)) throw new Error('请将「签字状态」配置为文本字段');
+  if (!items.some(f => f.field_name === '签字状态' && [1, 3, 7].includes(f.type))) throw new Error('请将「签字状态」配置为文本、单选或复选框字段');
   if (!items.some(f => f.field_name === '签名图片' && f.type === 17)) throw new Error('请将「签名图片」配置为附件字段');
   console.log('回写字段名称和类型检查通过（未执行写入）');
-  console.log('签字人在插件列表直接填写姓名和预留手机号，无需通讯录手机号权限。');
+  console.log('多人模式从表格的姓名、手机号列读取名单，在插件中勾选签字人；无需短信或通讯录手机号权限。');
   if (args.has('--public')) {
     const health = await fetch(publicUrl + '/health', { signal: AbortSignal.timeout(15000) }).then(r => r.json());
     if (health.version !== '2026-12-10-row-signers' || health.publicUrl !== publicUrl) throw new Error('公网服务版本或 BASE_URL 不匹配');
