@@ -90,6 +90,9 @@
         v-model:row-signer-ids="selectedRowSignerIds"
         :row-loading="rowLoading"
         :row-error="rowError"
+        :row-order-views="rowOrderViews"
+        :row-order-view-id="rowOrderViewId"
+        @update:row-order-view-id="onRowOrderViewChange"
         @reload-rows="loadRowSigners"
       />
 
@@ -167,6 +170,8 @@ import {
   isBitableAvailable,
   getSelection,
   getTableList,
+  getRecordIdsInViewOrder,
+  getRowOrderViews,
   getTableMetaList,
   getFieldMetaList,
   checkEditable,
@@ -228,6 +233,12 @@ const rowRecordIds = ref<string[]>([])
 const rowLoading = ref(false)
 const rowError = ref('')
 let rowReadVersion = 0
+const rowOrderViews = ref<{ id: string; name: string }[]>([])
+const rowOrderViewId = ref('')
+function onRowOrderViewChange(viewId: string): void {
+  rowOrderViewId.value = viewId
+  void loadRowSigners()
+}
 
 watch(fields, list => {
   rowNameField.value = list.find(f => /^(姓名|客户名称|名称)$/.test(f.name) && [1,3].includes(f.type))?.name || ''
@@ -253,9 +264,26 @@ async function loadRowSigners(): Promise<void> {
   try {
     const table = (await getTableList()).find(t => t.tableId === currentTableId.value)
     if (!table) throw new Error('找不到当前数据表')
-    const ids = [...new Set(await table.getRecordIdList())]
+    if (signMode.value === 'sequential') {
+      const views = await getRowOrderViews(currentTableId.value)
+      if (version !== rowReadVersion) return
+      rowOrderViews.value = views
+      if (!views.length) {
+        rowOrderViewId.value = ''
+        throw new Error('当前数据表没有表格视图，请先添加表格视图，再重新读取名单')
+      }
+      if (!views.some(v => v.id === rowOrderViewId.value)) {
+        const selection = await getSelection()
+        if (version !== rowReadVersion) return
+        rowOrderViewId.value = views.find(v => selection.tableId === currentTableId.value && v.id === selection.viewId)?.id || views[0].id
+      }
+    }
+    const ids = signMode.value === 'sequential'
+      ? await getRecordIdsInViewOrder(currentTableId.value, rowOrderViewId.value)
+      : [...new Set(await table.getRecordIdList())]
+    if (!ids.length && signMode.value === 'sequential') throw new Error('所选表格视图没有可见记录，请检查筛选条件或切换顺序来源视图')
     if (!ids.length || ids.length > 1000) throw new Error('逐行签字支持1至1000条记录，请调整表格后重新读取')
-    const signers = await resolveSigners({ appToken: appToken.value, tableId: currentTableId.value, recordIds: ids, participantMode: 'rows', rowSignerFields: {nameField:rowNameField.value,phoneField:rowPhoneField.value} })
+    const signers = await resolveSigners({ appToken: appToken.value, tableId: currentTableId.value, recordIds: ids, signMode: signMode.value, participantMode: 'rows', rowSignerFields: {nameField:rowNameField.value,phoneField:rowPhoneField.value} })
     if (version !== rowReadVersion) return
     rowSigners.value = signers
     selectedRowSignerIds.value = signers.map(s => s.id)
@@ -570,6 +598,7 @@ async function handleCreate(): Promise<void> {
       formName: formName.value.trim(),
       signMode: signMode.value,
       verifyIdentity: verifyIdentity.value,
+      identityMode: 'hybrid',
       signers: rows ? [] : signers.value.map(s => ({ id: s.id, name: s.name.trim(), ...(verifyIdentity.value ? { phone: s.phone } : {}) })),
       participantMode: rows ? 'rows' : 'manual',
       ...(rows ? { rowSignerFields: { nameField: rowNameField.value, phoneField: rowPhoneField.value }, rowSignerIds: selectedRowSignerIds.value } : {}),

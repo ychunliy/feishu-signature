@@ -9,6 +9,11 @@
     "npm": ">=9"
   },
   "scripts": {
+    "dev": "npm --prefix feishu-bitable-esign run dev",
+    "dev:widget": "npm --prefix feishu-bitable-esign run dev:widget",
+    "dev:server": "npm --prefix feishu-bitable-esign run dev:server",
+    "dev:h5": "npm --prefix feishu-bitable-esign run dev:h5",
+    "setup:dev": "npm --prefix feishu-bitable-esign ci --include=dev",
     "postinstall": "node scripts/publish-plugin.cjs install",
     "build": "node scripts/publish-plugin.cjs build",
     "build:widget": "npm run build"

@@ -68,6 +68,33 @@ export async function getTableList(): Promise<ITable[]> {
   } as ITable))
 }
 
+export async function getRowOrderViews(tableId: string): Promise<{ id: string; name: string }[]> {
+  const bitable = await getBitable()
+  const table = (await bitable.base.getTableList()).find(t => t.id === tableId)
+  if (!table) throw new Error('找不到当前数据表，请重新读取名单')
+  return (await table.getViewMetaList()).filter(v => v.type === 1).map(v => ({ id: v.id, name: v.name }))
+}
+
+/** Read the chosen grid view's displayed row order. */
+export async function getRecordIdsInViewOrder(tableId: string, viewId: string): Promise<string[]> {
+  const bitable = await getBitable()
+  const table = (await bitable.base.getTableList()).find(t => t.id === tableId)
+  if (!table) throw new Error('找不到当前数据表，请重新读取名单')
+  const view = await table.getViewById(viewId)
+  if (await view.getType() !== 1) throw new Error('请选择表格视图作为签字顺序来源')
+  const ids: string[] = []
+  let pageToken: number | undefined
+  do {
+    const page = await view.getVisibleRecordIdListByPage({ pageSize: 200, pageToken })
+    ids.push(...page.recordIds)
+    if (ids.length > 1000) throw new Error('逐级签字最多支持1000条记录，请调整当前视图后重新读取')
+    if (!page.hasMore) break
+    if (page.pageToken === undefined || page.pageToken === pageToken) throw new Error('读取表格顺序失败，请重新读取名单')
+    pageToken = page.pageToken
+  } while (true)
+  return [...new Set(ids)]
+}
+
 export async function getCurrentTable(): Promise<ITable> {
   const selection = await getSelection()
   const tables = await getTableList()

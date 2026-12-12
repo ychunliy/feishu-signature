@@ -60,6 +60,19 @@ export function getMyRecords(sessionId: string, signerId: string): Promise<impor
   return request(`/api/sessions/${sessionId}/my-records?signerId=${encodeURIComponent(signerId)}`)
 }
 
+export function verifyIdentity(sessionId: string, name: string, phone: string): Promise<{authToken:string}> {
+  return request(`/api/sessions/${sessionId}/verify-identity`, {method:'POST',body:JSON.stringify({name,phone})})
+}
+export function getMe(sessionId: string): Promise<import('@shared/types').VerifiedSigner> {
+  return request(`/api/sessions/${sessionId}/me`)
+}
+export function feishuLoginUrl(sessionId: string): string {
+  return `${BASE_URL}/api/auth/feishu/start/${encodeURIComponent(sessionId)}`
+}
+export function exchangeFeishuLogin(sessionId: string, code: string): Promise<{authToken:string}> {
+  return request('/api/auth/feishu/exchange', {method:'POST',credentials:'include',body:JSON.stringify({sessionId,code})})
+}
+
 /**
  * 获取会话记录数据
  * GET /api/sessions/:sessionId/records/:recordId?signerId=xxx

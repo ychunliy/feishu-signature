@@ -66,11 +66,11 @@ export function createSession(
  * @returns 会话状态概览（含已签/总数及各记录状态）
  */
 export function getSessionStatus(
-  sessionId: string
+  sessionId: string, managementToken?: string
 ): Promise<SessionStatus> {
-  return request<SessionStatus>(`/api/sessions/${sessionId}/status`)
+  return request<SessionStatus>(`/api/sessions/${sessionId}/status`, managementToken ? {headers:{Authorization:`Bearer ${managementToken}`}} : undefined)
 }
 
-export function resolveSigners(data: {appToken:string;tableId:string;recordIds:string[];signerFields?:import('@shared/types').SignerFieldPair[];participantMode?:'rows';rowSignerFields?:import('@shared/types').SignerFieldPair}): Promise<import('@shared/types').Signer[]> {
+export function resolveSigners(data: {appToken:string;tableId:string;recordIds:string[];signMode?:import('@shared/types').SignMode;signerFields?:import('@shared/types').SignerFieldPair[];participantMode?:'rows';rowSignerFields?:import('@shared/types').SignerFieldPair}): Promise<import('@shared/types').Signer[]> {
   return request('/api/sessions/participants', {method:'POST',body:JSON.stringify(data)})
 }

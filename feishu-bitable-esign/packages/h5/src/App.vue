@@ -29,17 +29,32 @@
     <!-- ========== 身份验证页面 ========== -->
     <div v-else-if="pageState === 'verify'" class="verify-page">
       <header class="nav-bar">
-        <span class="nav-title">手机号核对</span>
+        <span class="nav-title">本人信息核对</span>
       </header>
       <main class="content">
         <p v-if="sessionInfo?.formName" class="verify-form-name">
           确认单：{{ sessionInfo.formName }}
         </p>
 
-        <div class="card verify-card">
+        <div v-if="sessionInfo?.identityMode === 'hybrid'" class="card verify-card">
+          <h2 class="verify-title">查看本人的签字记录</h2>
+          <p v-if="loginHint" class="verify-desc" role="status">{{ loginHint }}</p>
+          <template v-if="sessionInfo.feishuLoginEnabled">
+            <button class="verify-btn" style="width:100%" :disabled="verifying" @click="startFeishuLogin">使用飞书账号识别本人</button>
+            <p class="verify-desc">企业内部人员可使用飞书账号匹配预留手机号。</p>
+          </template>
+          <label class="verify-desc" for="identity-name">本人姓名</label>
+          <input id="identity-name" v-model="nameInput" class="text-input" maxlength="100" aria-label="本人姓名" placeholder="请输入表格预留的本人姓名" autocomplete="name" :disabled="verifying" />
+          <label class="verify-desc" for="identity-phone">完整手机号</label>
+          <input id="identity-phone" v-model="phoneInput" class="text-input" type="tel" maxlength="24" aria-label="完整手机号" placeholder="请输入表格预留的完整11位手机号" autocomplete="tel" :disabled="verifying" @keyup.enter="handleIdentityVerify" />
+          <p class="verify-desc">外部人员填写姓名和手机号即可核对，不发送短信，不收取短信费。核对后仅显示匹配到的本人记录。</p>
+          <p v-if="sessionInfo.signMode === 'sequential'" class="verify-desc">按表格从上到下依次签字。未轮到您时可查看本人内容，轮到后自动开放签名。</p>
+          <button class="verify-btn" style="margin-top:16px;width:100%" :disabled="!isIdentityInputValid || verifying" @click="handleIdentityVerify">{{ verifying ? '核对中…' : '核对并查看本人记录' }}</button>
+        </div>
+        <div v-else class="card verify-card">
           <h2 class="verify-title">核对签字人手机号</h2>
           <p class="verify-desc">请选择本人姓名，输入制表人预留的完整11位手机号，核对一致后继续签字。</p>
-          <p v-if="sessionInfo?.signMode === 'sequential'" class="verify-desc">按姓名拼音依次签字，前一位签完才能继续。</p>
+          <p v-if="sessionInfo?.signMode === 'sequential'" class="verify-desc">按本确认单的名单顺序依次签字，前一位签完才能继续。</p>
           <select v-model="selectedSignerId" class="text-input" aria-label="选择签字人" :disabled="verifying" @change="resetVerification">
             <option value="">请选择签字人</option>
             <option v-for="s in sessionInfo?.signers || []" :key="s.id" :value="s.id" :disabled="s.canSign === false && !s.isSigned">{{ s.name }} · {{ s.maskedPhone }}{{ s.isSigned ? ' · 已签' : s.waitingFor ? ` · 等待${s.waitingFor}` : '' }}</option>
@@ -81,7 +96,7 @@
           <div class="card-title">需要签字的记录 ({{ verifiedSigner.records.length }})</div>
           <div
             v-for="(record, index) in verifiedSigner.records"
-            :key="record.recordId"
+            :key="`${record.signerId || ''}:${record.recordId}`"
             class="record-item"
             :class="{ 'no-border': index === verifiedSigner.records.length - 1 }"
             @click="handleSelectRecord(record)"
@@ -95,7 +110,7 @@
                 class="status-tag"
                 :class="record.isSigned ? 'tag-signed' : 'tag-pending'"
               >
-                {{ record.isSigned ? '已签' : '待签' }}
+                {{ record.isSigned ? '已签' : record.canSign === false ? '等待前序完成' : '待签' }}
               </span>
               <svg viewBox="0 0 24 24" width="18" height="18" class="arrow-icon">
                 <path d="M9 6L15 12L9 18" stroke="#c9cdd4" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none" />
@@ -204,7 +219,7 @@
         </template>
 
         <!-- 未签字：签名区域 -->
-        <template v-else-if="sessionData.canSign === false"><div class="card"><p>请等待 {{ sessionData.waitingFor }} 完成签字。</p><button @click="loadRecordData">刷新进度</button></div></template>
+        <template v-else-if="sessionData.canSign === false"><div class="card"><p>{{ sessionInfo?.identityMode === 'hybrid' ? '请等待前序签字完成，轮到您后将自动开放签名。' : `请等待 ${sessionData.waitingFor} 完成签字。` }}</p><button @click="loadRecordData">刷新进度</button></div></template>
         <template v-else>
           <div class="card signature-card">
             <div class="signature-header">
@@ -250,8 +265,8 @@
           <path d="M20 33L28 41L44 25" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" fill="none" />
         </svg>
       </div>
-      <h2 class="result-title">{{ pageState === 'complete' ? '全部签字完成' : '签字确认成功' }}</h2>
-      <p class="result-desc">{{ pageState === 'complete' ? '本确认单的所有签字人均已完成签字。' : submitMessage }}</p>
+      <h2 class="result-title">{{ pageState === 'complete' ? (sessionInfo?.identityMode === 'hybrid' ? '本人签字已完成' : '全部签字完成') : '签字确认成功' }}</h2>
+      <p class="result-desc">{{ pageState === 'complete' ? (sessionInfo?.identityMode === 'hybrid' ? '您在本确认单中需要签署的记录均已完成。' : '本确认单的所有签字人均已完成签字。') : submitMessage }}</p>
       <p v-if="pageState === 'complete' && writebackFailed" class="result-desc result-desc-error">{{ submitMessage }}</p>
 
       <div class="result-info">
@@ -261,7 +276,7 @@
         </div>
         <div v-if="pageState === 'complete'" class="result-info-row">
           <span class="result-info-label">完成进度</span>
-          <span class="result-info-value">{{ sessionInfo?.signers.length }} / {{ sessionInfo?.signers.length }} 人已完成</span>
+          <span class="result-info-value">{{ sessionInfo?.identityMode === 'hybrid' ? '本人全部记录已完成' : `${sessionInfo?.signers.length} / ${sessionInfo?.signers.length} 人已完成` }}</span>
         </div>
         <div v-if="signerNameText" class="result-info-row">
           <span class="result-info-label">签字人</span>
@@ -315,7 +330,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import SignaturePad from './components/SignaturePad.vue'
-import { verifyPhone, getSessionData, getSessionInfo, submitSignature, setAuthToken, getMyRecords } from './api'
+import { verifyPhone, verifyIdentity, getMe, feishuLoginUrl, exchangeFeishuLogin, getSessionData, getSessionInfo, submitSignature, setAuthToken, getMyRecords } from './api'
 import type { SessionDetail, SessionInfo, VerifiedSigner } from '@shared/types'
 
 // ========== 类型定义 ==========
@@ -328,7 +343,7 @@ const currentSignerId = ref('')
 
 function parseRoute(): void {
   // 1. 尝试 hash 路由: #/v/:sessionId (验证页面) 或 #/s/:sessionId/:signerId/:recordId (直接签字)
-  const hash = window.location.hash.slice(1)
+  const hash = window.location.hash.slice(1).split('?')[0]
   if (hash.startsWith('/')) {
     const parts = hash.split('/').filter(Boolean)
     if (parts.length >= 2 && parts[0] === 'v') {
@@ -399,6 +414,8 @@ function showToast(msg: string): void {
 
 // ========== 身份验证 ==========
 const phoneInput = ref('')
+const nameInput = ref('')
+const loginHint = ref('')
 const selectedSignerId = ref('')
 const verifying = ref(false)
 const verifiedSigner = ref<VerifiedSigner | null>(null)
@@ -406,7 +423,48 @@ const sessionInfo = ref<SessionInfo | null>(null)
 const submitMessage = ref('')
 const writebackFailed = ref(false)
 const isPhoneInputValid = computed(() => !!selectedSignerId.value && /^1\d{10}$/.test(phoneInput.value))
+const normalizedPhone = computed(() => phoneInput.value.replace(/[\s()-]/g, '').replace(/^\+?86(?=1\d{10}$)/, ''))
+const isIdentityInputValid = computed(() => !!nameInput.value.trim() && /^1\d{10}$/.test(normalizedPhone.value))
+function saveAuth(value: string): void {
+  setAuthToken(value)
+  try {
+    const key = `esign-identity:${sessionId.value}`
+    if (value) sessionStorage.setItem(key, JSON.stringify({token:value,expiresAt:Date.now()+25*60000}))
+    else sessionStorage.removeItem(key)
+  } catch { /* In-memory authorization still works when browser storage is disabled. */ }
+}
+function restoreAuth(): void {
+  try {
+    const cached = JSON.parse(sessionStorage.getItem(`esign-identity:${sessionId.value}`) || 'null')
+    if (cached && cached.expiresAt > Date.now() && typeof cached.token === 'string') setAuthToken(cached.token)
+  } catch { /* A fresh verification remains available. */ }
+}
+function startFeishuLogin(): void { window.location.assign(feishuLoginUrl(sessionId.value)) }
+async function enterOwnRecords(): Promise<void> {
+  const me = await getMe(sessionId.value)
+  verifiedSigner.value = me
+  currentSignerId.value = me.signerId
+  sessionInfo.value = await getSessionInfo(sessionId.value)
+  if (showCompletion(sessionInfo.value)) return
+  const selected = me.records.find(r => r.recordId === currentRecordId.value && (!currentSignerId.value || r.signerId === currentSignerId.value))
+  const target = selected || (me.records.length === 1 ? me.records[0] : undefined)
+  if (target) { currentRecordId.value = target.recordId; currentSignerId.value = target.signerId || me.signerId; await loadRecordData() }
+  else { currentRecordId.value = ''; pageState.value = 'records' }
+}
+async function handleIdentityVerify(): Promise<void> {
+  if (!isIdentityInputValid.value || verifying.value) return
+  verifying.value = true
+  try {
+    const result = await verifyIdentity(sessionId.value, nameInput.value.trim(), normalizedPhone.value)
+    saveAuth(result.authToken)
+    nameInput.value = ''; phoneInput.value = ''
+    await enterOwnRecords()
+  } catch(e) { showToast(e instanceof Error ? e.message : '核对失败') }
+  finally { verifying.value = false }
+}
 function showCompletion(info: SessionInfo): boolean {
+  if (info.identityMode === 'hybrid' && !info.identityVerified) return false
+  if (info.identityMode === 'hybrid' && info.allSigned !== true) return false
   if (!info.signers.length || !info.signers.every(s => s.isSigned === true)) return false
   phoneInput.value = ''
   hasMoreRecords.value = false
@@ -415,7 +473,8 @@ function showCompletion(info: SessionInfo): boolean {
 }
 function resetVerification(): void {
   phoneInput.value = ''
-  setAuthToken('')
+  saveAuth('')
+  nameInput.value = ''
   verifiedSigner.value = null
   currentSignerId.value = ''
   sessionData.value = null
@@ -471,7 +530,8 @@ function handleBackToVerify(): void {
 }
 
 // ========== 记录选择 ==========
-function handleSelectRecord(record: { recordId: string; isSigned: boolean }): void {
+function handleSelectRecord(record: { recordId: string; isSigned: boolean; signerId?: string }): void {
+  if (record.signerId) currentSignerId.value = record.signerId
   currentRecordId.value = record.recordId
   loadRecordData()
 }
@@ -505,6 +565,8 @@ async function updateLiveProgress(): Promise<void> {
     const info = await getSessionInfo(sessionId.value)
     if (submitting.value || verifying.value || !['form', 'verify', 'records', 'success'].includes(pageState.value)) return
     sessionInfo.value = info
+    if (info.identityMode === 'hybrid' && !info.identityVerified && verifiedSigner.value) { handleBackToVerify(); showToast('核对已失效，请重新进入本人记录'); return }
+    if (info.identityMode === 'hybrid' && verifiedSigner.value) verifiedSigner.value.records = await getMyRecords(sessionId.value, verifiedSigner.value.signerId)
     if (showCompletion(info)) return
     if (pageState.value === 'form' && sessionData.value && currentSignerId.value && info.signMode !== 'single') {
       const recordId = currentRecordId.value
@@ -596,8 +658,8 @@ async function handleSubmit(): Promise<void> {
     recordId: currentRecordId.value,
     signatureData: dataUrl,
 
-    signerId: verifiedSigner.value?.signerId || currentSignerId.value || undefined,
-    signerName: verifiedSigner.value?.name || sessionData.value?.currentSigner?.name || '签字人',
+    signerId: currentSignerId.value || verifiedSigner.value?.signerId || undefined,
+    signerName: sessionData.value?.currentSigner?.name || verifiedSigner.value?.name || '签字人',
   }
 
   await submit(lastPayload.value)
@@ -689,11 +751,35 @@ function formatTime(time: string): string {
 
 // ========== 初始化 ==========
 async function init(): Promise<void> {
+  pageState.value = 'loading'
   setAuthToken('')
   parseRoute()
   if (!sessionId.value) { errorMsg.value = '无效的链接'; pageState.value = 'error'; return }
   try {
+    restoreAuth()
     sessionInfo.value = await getSessionInfo(sessionId.value)
+    if (sessionInfo.value.verifyIdentity && sessionInfo.value.identityMode === 'hybrid') {
+      const params = new URLSearchParams(window.location.hash.split('?')[1] || '')
+      const code = params.get('loginCode')
+      const loginError = params.get('loginError')
+      if (code || loginError) history.replaceState(null, '', `${location.pathname}${location.search}#/v/${sessionId.value}`)
+      if (code) {
+        try { saveAuth((await exchangeFeishuLogin(sessionId.value, code)).authToken); await enterOwnRecords(); return }
+        catch(e) { saveAuth(''); loginHint.value = e instanceof Error ? e.message : '飞书登录失败，请填写本人信息' }
+      }
+      if (loginError) loginHint.value = loginError
+      if (sessionInfo.value.identityVerified) {
+        try { await enterOwnRecords(); return }
+        catch { saveAuth(''); loginHint.value = '本人信息核对已失效，请重新核对' }
+      }
+      let attempted = false
+      try { attempted = sessionStorage.getItem(`esign-feishu-attempt:${sessionId.value}`) === '1' } catch { attempted = true }
+      if (/Feishu|Lark/i.test(navigator.userAgent) && sessionInfo.value.feishuLoginEnabled && !attempted && !loginError && !code) {
+        try { sessionStorage.setItem(`esign-feishu-attempt:${sessionId.value}`, '1') } catch { /* Manual login remains available. */ }
+        startFeishuLogin(); return
+      }
+      pageState.value = 'verify'; return
+    }
     if (showCompletion(sessionInfo.value)) return
     if (sessionInfo.value.verifyIdentity) {
       selectedSignerId.value = sessionInfo.value.signers.length === 1 ? sessionInfo.value.signers[0].id : ''

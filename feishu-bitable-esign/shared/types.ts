@@ -55,6 +55,8 @@ export interface CreateSessionRequest {
   signMode: SignMode
   /** 是否验证身份 */
   verifyIdentity: boolean
+  /** hybrid: 飞书登录或姓名与手机号核对；legacy 仅兼容旧集成 */
+  identityMode?: 'hybrid' | 'legacy'
   /** 手动预留的签字人；逐行模式由后端从表格重新读取 */
   signers: Signer[]
   /** 记录 ID 列表 */
@@ -82,6 +84,10 @@ export interface SessionInfo {
   tableName: string
   signMode: SignMode
   verifyIdentity: boolean
+  identityMode?: 'hybrid' | 'legacy'
+  feishuLoginEnabled?: boolean
+  identityVerified?: boolean
+  allSigned?: boolean
   fields: FieldConfig[]
   recordIds: string[]
   signers: (Signer & { isSigned?: boolean; canSign?: boolean; waitingFor?: string })[]
@@ -94,6 +100,8 @@ export interface CreateSessionResponse {
   sessionId: string
   qrCodeUrl: string
   shareUrl: string
+  /** 仅创建端保存，不能放进签字链接 */
+  managementToken?: string
 }
 
 /** 签字人验证结果 */
@@ -108,6 +116,7 @@ export interface VerifiedSigner {
 
 /** 签字人的记录项 */
 export interface SignerRecordItem {
+  signerId?: string
   recordId: string
   isSigned: boolean
   canSign?: boolean

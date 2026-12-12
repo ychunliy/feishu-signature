@@ -24,6 +24,12 @@
     </section>
     <section v-if="signMode !== 'single'" class="card">
       <h3>表格签字人（每行一人）</h3>
+      <label v-if="signMode === 'sequential'">顺序来源视图
+        <select :value="rowOrderViewId" aria-label="顺序来源视图" :disabled="rowLoading" @change="emit('update:rowOrderViewId', ($event.target as HTMLSelectElement).value)">
+          <option value="">请选择表格视图</option>
+          <option v-for="view in rowOrderViews" :key="view.id" :value="view.id">{{ view.name }}</option>
+        </select>
+      </label>
       <label>姓名列
         <select :value="rowNameField" aria-label="表格姓名列" @change="emit('update:rowNameField', ($event.target as HTMLSelectElement).value)">
           <option value="">请选择姓名列</option><option v-for="f in availableFields.filter(f => [1,3].includes(f.type))" :key="f.id" :value="f.name">{{ f.name }}</option>
@@ -34,7 +40,7 @@
           <option value="">请选择手机号列</option><option v-for="f in availableFields.filter(f => [1,13].includes(f.type))" :key="f.id" :value="f.name">{{ f.name }}</option>
         </select>
       </label>
-      <p>自动读取当前数据表的所有行，每行对应一位独立签字人，最多1000行，默认全选，可勾选本次参与的人。{{ signMode === 'sequential' ? '勾选的人按姓名拼音依次签字，前一位签完后，下一位才能签。' : '名单按姓名拼音排列，各人可独立签字。' }}仅勾选的人参与本次签字，每人只查看和签署自己的记录。手机号与本行预留号码核对，不发送短信。重新读取名单后恢复全选。</p>
+      <p>{{ signMode === 'sequential' ? '按所选表格视图从上到下读取名单' : '自动读取当前数据表的所有行' }}，每行对应一位独立签字人，最多1000行，默认全选，可勾选本次参与的人。{{ signMode === 'sequential' ? '勾选的人按表格从上到下依次签字，前一位签完后，下一位才能签。调整表格顺序后请重新读取名单，新建确认单后顺序固定。' : '名单按姓名拼音排列，各人可独立签字。' }}仅勾选的人参与本次签字，每人只查看和签署自己的记录。内部优先用飞书账号识别预留手机号；外部填写本人姓名和完整手机号核对，不发送短信。逐级模式可提前查看本人内容，轮到后自动开放签名。重新读取名单后恢复全选。</p>
       <button type="button" :disabled="rowLoading" @click="emit('reload-rows')">{{ rowLoading ? '正在读取…' : '重新读取表格名单' }}</button>
       <p v-if="rowError" role="alert">{{ rowError }}</p>
       <p v-else-if="rowLoading">正在核对表格姓名和手机号…</p>
@@ -69,7 +75,7 @@
           </div>
         </div>
       </div>
-      <p v-if="verifyIdentity">签字时选择本人姓名，输入与这里一致的完整手机号。不发送短信。</p>
+      <p v-if="verifyIdentity">签字时用飞书账号识别，或填写与这里一致的姓名和完整手机号。不展示全员名单，不发送短信。姓名和手机号仅作信息核对，知道这些信息的人仍可能冒用。</p>
       <p v-else>打开签字链接即可签字，不需要手机号。</p>
     </section>
     <section class="card">
@@ -98,6 +104,7 @@ const props = defineProps<{
   recordOptions: { recordId: string; label: string }[]; availableFields: FieldConfig[]
   rowNameField: string; rowPhoneField: string; rowSigners: Signer[]; rowLoading: boolean; rowError: string
   rowSignerIds: string[]
+  rowOrderViews: { id: string; name: string }[]; rowOrderViewId: string
 }>()
 const emit = defineEmits<{
   (e: 'update:formName', v: string): void
@@ -110,11 +117,12 @@ const emit = defineEmits<{
   (e: 'update:rowNameField', v: string): void
   (e: 'update:rowPhoneField', v: string): void
   (e: 'reload-rows'): void
+  (e: 'update:rowOrderViewId', v: string): void
   (e: 'update:rowSignerIds', v: string[]): void
 }>()
 const modes = [
   { key: 'plain', title: '单人签字', desc: '打开即可签字' },
-  { key: 'single', title: '单人签字 · 手机号核对', desc: '输入预留手机号后签字' },
+  { key: 'single', title: '单人签字 · 本人信息核对', desc: '飞书识别或姓名、手机号核对后签字' },
   { key: 'multi', title: '多人会签', desc: '每行一人，签完立即回写本行' },
   { key: 'sequential', title: '逐级签字', desc: '每行一人，按顺序签字' },
 ]

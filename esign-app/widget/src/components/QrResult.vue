@@ -165,7 +165,7 @@ function selectShareLink(): void {
   shareLinkInput.value?.select()
 }
 
-const verifyIdentityText = computed(() => props.signMode === 'sequential' ? '逐级签字 · 手机号核对' : props.signMode === 'multi' ? '多人会签 · 手机号核对' : props.verifyIdentity ? '单人签字 · 手机号核对' : '单人签字 · 无需验证')
+const verifyIdentityText = computed(() => props.signMode === 'sequential' ? '逐级签字 · 本人信息核对' : props.signMode === 'multi' ? '多人会签 · 本人信息核对' : props.verifyIdentity ? '单人签字 · 本人信息核对' : '单人签字 · 无需验证')
 const isComputerOnly = computed(() => {
   try {
     const host = new URL(props.shareUrl).hostname

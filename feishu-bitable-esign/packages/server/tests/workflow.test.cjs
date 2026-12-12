@@ -14,6 +14,7 @@ let uploadedCount = 0;
 let failWriteback = false;
 let failRecordRead = false;
 let contactRequests = 0;
+let loginMobile = '+8613900000002';
 const extraFields = [{ field_name: '姓名', field_id: 'name', type: 3 }, { field_name: '手机号码', field_id: 'phone', type: 1 }, { field_name: '签字人2', field_id: 'name2', type: 1 }, { field_name: '手机号2', field_id: 'phone2', type: 13 }];
 const tableFields = [{ nameField: '姓名', phoneField: '手机号码' }, { nameField: '签字人2', phoneField: '手机号2' }];
 const writtenRecords = new Map();
@@ -21,6 +22,13 @@ global.fetch = async (url, options = {}) => {
   if (String(url).startsWith('http://127.0.0.1:')) return realFetch(url, options);
   const value = String(url);
   if (value.includes('tenant_access_token')) return Response.json({ code: 0, tenant_access_token: 'token', expire: 7200 });
+  if (value.includes('/oauth/v3/token')) {
+    const body = Object.fromEntries(new URLSearchParams(options.body));
+    assert.equal(body.grant_type, 'authorization_code');
+    assert.equal(body.client_id, 'test');
+    return Response.json({ code: 0, access_token: 'test-user-token' });
+  }
+  if (value.includes('/authen/v1/user_info')) return Response.json({ code: 0, data: { name: '飞书昵称不会用作匹配', mobile: loginMobile } });
   if (value.includes('/contact/v3/users/')) { contactRequests++; return Response.json({ code: 0, data: { user: people[value.split('/users/')[1].split('?')[0]] } }); }
   if (value.includes('/fields')) return Response.json({ code: 0, data: { items: [...extraFields, { field_name: '签字人', field_id: 'person', type: 11 }, { field_name: '签字状态', field_id: 'status', type: 1 }, { field_name: '签名图片', field_id: 'images', type: 17 }] } });
   if (value.includes('/medias/upload_all')) {
@@ -40,6 +48,8 @@ const app = express();
 app.use(express.json({ limit: '3mb' }));
 app.use('/api/sessions', require('../dist/packages/server/src/routes/sessions').default);
 app.use('/api/sign', require('../dist/packages/server/src/routes/sign').default);
+app.use('/api/auth/feishu', require('../dist/packages/server/src/routes/feishu-login').default);
+app.use('/uploads', require('../dist/packages/server/src/services/signature-url').protectSignature, express.static(require('node:path').resolve('uploads')));
 const server = app.listen(0, '127.0.0.1');
 const ready = new Promise(resolve => server.once('listening', resolve));
 async function api(path, data, token) {
@@ -50,7 +60,7 @@ async function api(path, data, token) {
   });
   return res.json();
 }
-const body = (mode, verifyIdentity = true) => ({ appToken: 'app', tableId: 'table', tableName: '测试', fields: [{ id: 'name', name: '姓名', type: 1, selected: true, order: 0 }], recordIds: ['rec'], formName: '测试确认单', signMode: mode, verifyIdentity, personField: '签字人', signers: mode === 'single' && verifyIdentity ? [{ id: 'ou_l' }] : [] });
+const body = (mode, verifyIdentity = true) => ({ identityMode: 'legacy', appToken: 'app', tableId: 'table', tableName: '测试', fields: [{ id: 'name', name: '姓名', type: 1, selected: true, order: 0 }], recordIds: ['rec'], formName: '测试确认单', signMode: mode, verifyIdentity, personField: '签字人', signers: mode === 'single' && verifyIdentity ? [{ id: 'ou_l' }] : [] });
 const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jZ5kAAAAASUVORK5CYII=';
 const sign = (signerId) => ({ recordId: 'rec', signerId, signerName: '伪造姓名', signatureData: png });
 
@@ -503,37 +513,40 @@ test('row co-signing supports more than 100 rows and checks each completed check
   } finally {extraFields.shift();}
 });
 
-test('row sequential signing enforces pinyin order and writes each signature to its own row immediately', async () => {
+test('row sequential signing enforces table row order and writes each signature to its own row immediately', async () => {
   writtenRecords.set('rowseq-z', { 姓名: '张客户', 手机号码: '13500000001', 签字状态: '未签', 签名图片: [] });
   writtenRecords.set('rowseq-l', { 姓名: '李客户', 手机号码: '13500000002', 签字状态: '未签', 签名图片: [] });
-  const created = await api('/api/sessions', { ...rowsConfig(['rowseq-z', 'rowseq-l']), signMode: 'sequential' });
+  const config = { ...rowsConfig(['rowseq-z', 'rowseq-l']), signMode: 'sequential' };
+  const preview = await api('/api/sessions/participants', config);
+  assert.deepEqual(preview.data.map(s => s.name), ['张客户', '李客户']);
+  const created = await api('/api/sessions', config);
   assert.equal(created.code, 0);
   const id = created.data.sessionId;
   const info = (await api(`/api/sessions/${id}`)).data;
   const [first, second] = info.signers;
-  assert.deepEqual(info.signers.map(s => s.name), ['李客户', '张客户']);
+  assert.deepEqual(info.signers.map(s => s.name), ['张客户', '李客户']);
   assert.equal(second.canSign, false);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sign_records WHERE session_id=?').get(id).n, 2);
-  assert.match((await api(`/api/sessions/${id}/verify-phone`, { signerId: second.id, phone: '13500000001' })).message, /等待李客户/);
+  assert.match((await api(`/api/sessions/${id}/verify-phone`, { signerId: second.id, phone: '13500000002' })).message, /等待张客户/);
   const session = db.prepare('SELECT * FROM sessions WHERE id=?').get(id);
   const secondSigner = JSON.parse(session.signers).find(s => s.id === second.id);
   const bypass = authorizeSigner(session, secondSigner, secondSigner.phone, 'row-sequential');
-  assert.match((await api(`/api/sign/${id}/sign`, { ...sign(second.id), recordId: 'rowseq-z' }, bypass)).message, /等待李客户/);
-  const auth = await api(`/api/sessions/${id}/verify-phone`, { signerId: first.id, phone: '13500000002' });
-  assert.deepEqual(auth.data.signer.records.map(r => r.recordId), ['rowseq-l']);
-  assert.notEqual((await api(`/api/sign/${id}/sign`, { ...sign(first.id), recordId: 'rowseq-z' }, auth.data.authToken)).code, 0);
-  assert.equal((await api(`/api/sign/${id}/sign`, { ...sign(first.id), recordId: 'rowseq-l' }, auth.data.authToken)).data.writebackSuccess, true);
-  assert.equal(writtenRecords.get('rowseq-l').签字状态, '已签');
-  assert.equal(writtenRecords.get('rowseq-l').签名图片.length, 1);
-  assert.equal(writtenRecords.get('rowseq-z').签字状态, '未签');
-  assert.equal(writtenRecords.get('rowseq-z').签名图片.length, 0);
-  assert.equal((await api(`/api/sessions/${id}/status`)).data.signedCount, 1);
-  assert.equal((await api(`/api/sessions/${id}`)).data.signers[1].canSign, true);
-  const auth2 = await api(`/api/sessions/${id}/verify-phone`, { signerId: second.id, phone: '13500000001' });
-  assert.deepEqual(auth2.data.signer.records.map(r => r.recordId), ['rowseq-z']);
-  assert.equal((await api(`/api/sign/${id}/sign`, { ...sign(second.id), recordId: 'rowseq-z' }, auth2.data.authToken)).data.writebackSuccess, true);
+  assert.match((await api(`/api/sign/${id}/sign`, { ...sign(second.id), recordId: 'rowseq-l' }, bypass)).message, /等待张客户/);
+  const auth = await api(`/api/sessions/${id}/verify-phone`, { signerId: first.id, phone: '13500000001' });
+  assert.deepEqual(auth.data.signer.records.map(r => r.recordId), ['rowseq-z']);
+  assert.notEqual((await api(`/api/sign/${id}/sign`, { ...sign(first.id), recordId: 'rowseq-l' }, auth.data.authToken)).code, 0);
+  assert.equal((await api(`/api/sign/${id}/sign`, { ...sign(first.id), recordId: 'rowseq-z' }, auth.data.authToken)).data.writebackSuccess, true);
   assert.equal(writtenRecords.get('rowseq-z').签字状态, '已签');
   assert.equal(writtenRecords.get('rowseq-z').签名图片.length, 1);
+  assert.equal(writtenRecords.get('rowseq-l').签字状态, '未签');
+  assert.equal(writtenRecords.get('rowseq-l').签名图片.length, 0);
+  assert.equal((await api(`/api/sessions/${id}/status`)).data.signedCount, 1);
+  assert.equal((await api(`/api/sessions/${id}`)).data.signers[1].canSign, true);
+  const auth2 = await api(`/api/sessions/${id}/verify-phone`, { signerId: second.id, phone: '13500000002' });
+  assert.deepEqual(auth2.data.signer.records.map(r => r.recordId), ['rowseq-l']);
+  assert.equal((await api(`/api/sign/${id}/sign`, { ...sign(second.id), recordId: 'rowseq-l' }, auth2.data.authToken)).data.writebackSuccess, true);
+  assert.equal(writtenRecords.get('rowseq-l').签字状态, '已签');
+  assert.equal(writtenRecords.get('rowseq-l').签名图片.length, 1);
   assert.equal((await api(`/api/sessions/${id}/status`)).data.signedCount, 2);
   assert.equal((await api(`/api/sessions/${id}`)).data.signers.every(s => s.isSigned), true);
 });
@@ -542,7 +555,7 @@ test('checked row signers alone determine assignment, sequential order and whole
   for (const mode of ['multi', 'sequential']) {
     const ids = ['pick-l-' + mode, 'pick-w-' + mode, 'pick-z-' + mode];
     ['李客户', '王客户', '张客户'].forEach((name, i) => writtenRecords.set(ids[i], { 姓名: name, 手机号码: '1390000000' + (i + 1), 签字状态: '未签', 签名图片: [] }));
-    const config = { ...rowsConfig(ids), signMode: mode };
+    const config = { ...rowsConfig(mode === 'sequential' ? [...ids].reverse() : ids), signMode: mode };
     const participants = (await api('/api/sessions/participants', config)).data;
     const checked = participants.filter(s => s.name !== '李客户');
     for (const rowSignerIds of [[], ['unknown'], 'invalid', [null]]) {
@@ -554,16 +567,17 @@ test('checked row signers alone determine assignment, sequential order and whole
     assert.equal(created.code, 0);
     const id = created.data.sessionId;
     let info = (await api(`/api/sessions/${id}`)).data;
-    assert.deepEqual(info.signers.map(s => s.name), ['王客户', '张客户']);
+    assert.deepEqual(info.signers.map(s => s.name), mode === 'sequential' ? ['张客户', '王客户'] : ['王客户', '张客户']);
     assert.deepEqual([...info.recordIds].sort(), ids.slice(1).sort());
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sign_records WHERE session_id=?').get(id).n, 2);
     assert.equal(info.signers[0].canSign, true, 'unchecked predecessor must not block');
     if (mode === 'sequential') assert.equal(info.signers[1].canSign, false);
     for (const [i, signer] of info.signers.entries()) {
-      const auth = await api(`/api/sessions/${id}/verify-phone`, { signerId: signer.id, phone: '1390000000' + (i + 2) });
+      const recordIndex = mode === 'sequential' ? 2 - i : i + 1;
+      const auth = await api(`/api/sessions/${id}/verify-phone`, { signerId: signer.id, phone: '1390000000' + (recordIndex + 1) });
       assert.equal(auth.code, 0);
-      assert.deepEqual(auth.data.signer.records.map(r => r.recordId), [ids[i + 1]]);
-      const submitted = await api(`/api/sign/${id}/sign`, { ...sign(signer.id), recordId: ids[i + 1] }, auth.data.authToken);
+      assert.deepEqual(auth.data.signer.records.map(r => r.recordId), [ids[recordIndex]]);
+      const submitted = await api(`/api/sign/${id}/sign`, { ...sign(signer.id), recordId: ids[recordIndex] }, auth.data.authToken);
       assert.equal(submitted.data.writebackSuccess, true);
       assert.equal(writtenRecords.get(ids[0]).签字状态, '未签');
       const status = (await api(`/api/sessions/${id}/status`)).data;
@@ -576,6 +590,175 @@ test('checked row signers alone determine assignment, sequential order and whole
     writtenRecords.get(ids[1]).手机号码 = '13900000009';
     assert.match((await api('/api/sessions', { ...config, rowSignerIds: checked.map(s => s.id) })).message, /签字人已变更/);
   }
+});
+
+test('hybrid scanner hides the directory, matches name and phone, and isolates every API and attachment', async () => {
+  writtenRecords.set('private-z', { 姓名: '张客户', 手机号码: '13900000001', 签名图片: [] });
+  writtenRecords.set('private-l', { 姓名: '李客户', 手机号码: '13900000002', 签名图片: [] });
+  const config = { ...rowsConfig(['private-z','private-l']) };
+  delete config.identityMode; // New callers default to the private scanner.
+  const created = await api('/api/sessions', config);
+  assert.equal(created.code, 0);
+  const id = created.data.sessionId;
+  const info = (await api(`/api/sessions/${id}`)).data;
+  assert.equal(info.identityMode, 'hybrid');
+  assert.deepEqual(info.signers, []);
+  assert.deepEqual(info.fields, []);
+  assert.deepEqual(info.recordIds, []);
+  assert.equal(info.identityVerified, false);
+  const raw = JSON.stringify(info);
+  for (const secret of ['张客户','李客户','13900000001','139****0001','private-z','private-l']) assert.ok(!raw.includes(secret));
+  const signed = JSON.parse(db.prepare('SELECT signers FROM sessions WHERE id=?').get(id).signers);
+  const z = signed.find(s=>s.name==='张客户'), l = signed.find(s=>s.name==='李客户');
+  assert.notEqual((await api(`/api/sessions/${id}/status`)).code, 0);
+  assert.notEqual((await api(`/api/sessions/${id}/verify-phone`, {signerId:l.id,phone:l.phone})).code, 0);
+  for (const body of [{name:'李客户',phone:'13900000001'},{name:'李客户',phone:'0002'},{phone:'13900000002'},{name:'未知',phone:'13900000002'}]) {
+    const result = await api(`/api/sessions/${id}/verify-identity`,body);
+    assert.notEqual(result.code,0);
+    assert.ok(!JSON.stringify(result).includes('张客户'));
+  }
+  const auth = await api(`/api/sessions/${id}/verify-identity`, {name:' 李客户 ',phone:'+86 13900000002',signerId:z.id});
+  assert.equal(auth.code,0);
+  const token=auth.data.authToken;
+  const me=(await api(`/api/sessions/${id}/me`,undefined,token)).data;
+  assert.equal(me.name,'李客户');
+  assert.deepEqual(me.records.map(r=>r.recordId),['private-l']);
+  assert.equal(me.phone,'139****0002');
+  assert.notEqual((await api(`/api/sessions/${id}/records/private-z?signerId=${z.id}`,undefined,token)).code,0);
+  assert.notEqual((await api(`/api/sign/${id}/sign`,{...sign(z.id),recordId:'private-z'},token)).code,0);
+  const status=(await api(`/api/sessions/${id}/status`,undefined,token)).data;
+  assert.deepEqual(status.records.map(r=>r.recordId),['private-l']);
+  const manager=(await api(`/api/sessions/${id}/status`,undefined,created.data.managementToken)).data;
+  assert.equal(manager.records.length,2);
+  assert.notEqual((await api(`/api/sessions/${id}/me`,undefined,created.data.managementToken)).code,0);
+  const result=await api(`/api/sign/${id}/sign`,{...sign(l.id),recordId:'private-l'},token);
+  assert.equal(result.data.writebackSuccess,true);
+  const detail=(await api(`/api/sessions/${id}/records/private-l?signerId=${l.id}`,undefined,token)).data;
+  assert.ok(detail.allSigners.every(s=>s.signerId===l.id));
+  const receipt=new URL(result.data.receiptUrl);
+  await ready;
+  const origin=`http://127.0.0.1:${server.address().port}`;
+  assert.equal((await realFetch(origin+receipt.pathname)).status,403);
+  const encodedPath=receipt.pathname.replace(/\/(.)\.?(?=[^/]*$)/,(_whole,ch)=>'/%'+ch.charCodeAt(0).toString(16));
+  assert.equal((await realFetch(origin+encodedPath)).status,403);
+  assert.equal((await realFetch(origin+receipt.pathname.toUpperCase().replace('/UPLOADS/','/uploads/'))).status,403);
+  assert.equal((await realFetch(origin+receipt.pathname+receipt.search)).status,200);
+  assert.equal((await realFetch(origin+receipt.pathname+'?expires='+Date.now()+'&signature='+'0'.repeat(64))).status,403);
+  const ownInfo=(await api(`/api/sessions/${id}`,undefined,token)).data;
+  assert.equal(ownInfo.allSigned,true);
+  assert.equal(ownInfo.signers.length,1);
+  assert.ok(!JSON.stringify(ownInfo).includes('张客户'));
+  db.prepare('UPDATE identity_auth SET expires_at=0 WHERE session_id=?').run(id);
+  assert.notEqual((await api(`/api/sessions/${id}/me`,undefined,token)).code,0);
+});
+
+test('hybrid sequential verification is allowed early but only the correct row unlocks after predecessors', async () => {
+  const ids=['hybrid-first','hybrid-second','hybrid-third'];
+  ids.forEach((id,i)=>writtenRecords.set(id,{姓名:['张客户','李客户','王客户'][i],手机号码:'1390000000'+(i+1),签名图片:[]}));
+  const created=await api('/api/sessions',{...rowsConfig(ids),identityMode:'hybrid',signMode:'sequential'});
+  const id=created.data.sessionId;
+  const login=async(name,phone)=>(await api(`/api/sessions/${id}/verify-identity`,{name,phone})).data.authToken;
+  const second=await login('李客户','13900000002');
+  let me=(await api(`/api/sessions/${id}/me`,undefined,second)).data;
+  assert.equal(me.records[0].canSign,false);
+  assert.equal(me.records[0].waitingFor,'前序签字人');
+  const payload={...sign(me.signerId),recordId:ids[1]};
+  const blocked=await api(`/api/sign/${id}/sign`,payload,second);
+  assert.match(blocked.message,/前序/);
+  assert.ok(!blocked.message.includes('张客户'));
+  const detail=(await api(`/api/sessions/${id}/records/${ids[1]}?signerId=${me.signerId}`,undefined,second)).data;
+  assert.equal(detail.canSign,false);
+  assert.ok(!JSON.stringify(detail).includes('张客户'));
+  const first=await login('张客户','13900000001');
+  const firstMe=(await api(`/api/sessions/${id}/me`,undefined,first)).data;
+  assert.equal((await api(`/api/sign/${id}/sign`,{...sign(firstMe.signerId),recordId:ids[0]},first)).code,0);
+  me=(await api(`/api/sessions/${id}/me`,undefined,second)).data;
+  assert.equal(me.records[0].canSign,true);
+  assert.equal((await api(`/api/sign/${id}/sign`,payload,second)).code,0);
+  assert.notEqual((await api(`/api/sign/${id}/sign`,payload,second)).code,0);
+});
+
+test('hybrid identity includes every matching row and never grants differently named people sharing a phone', async () => {
+  const ids=['repeat-a','repeat-b','shared-phone'];
+  ids.forEach((id,i)=>writtenRecords.set(id,{姓名:i===2?'其他客户':'同名客户',手机号码:'13900000001',签名图片:[]}));
+  const created=await api('/api/sessions',{...rowsConfig(ids),identityMode:'hybrid'});
+  const id=created.data.sessionId;
+  const auth=await api(`/api/sessions/${id}/verify-identity`,{name:'同名客户',phone:'13900000001'});
+  const me=(await api(`/api/sessions/${id}/me`,undefined,auth.data.authToken)).data;
+  assert.deepEqual(me.records.map(r=>r.recordId).sort(),ids.slice(0,2));
+  const submit=await api(`/api/sign/${id}/sign`,{...sign(me.records[0].signerId),recordId:me.records[0].recordId},auth.data.authToken);
+  assert.equal(submit.data.hasMoreRecords,true);
+  const {matchIdentity}=require('../dist/packages/server/src/services/auth');
+  const row=db.prepare('SELECT * FROM sessions WHERE id=?').get(id);
+  assert.throws(()=>matchIdentity(row,'13900000001'),/多个姓名/);
+  const remoteSigner=JSON.parse(row.signers).find(s=>s.name==='其他客户');
+  assert.notEqual((await api(`/api/sessions/${id}/records/shared-phone?signerId=${remoteSigner.id}`,undefined,auth.data.authToken)).code,0);
+});
+
+test('hybrid Feishu login binds browser and session, resolves server phone, and consumes codes once', async () => {
+  process.env.FEISHU_OAUTH_ENABLED='true';
+  writtenRecords.set('login-z',{姓名:'张客户',手机号码:'13900000001'});
+  writtenRecords.set('login-l',{姓名:'李客户',手机号码:'13900000002'});
+  const created=await api('/api/sessions',{...rowsConfig(['login-z','login-l']),identityMode:'hybrid'});
+  const id=created.data.sessionId;
+  const origin=`http://127.0.0.1:${server.address().port}`;
+  const start=await realFetch(origin+`/api/auth/feishu/start/${id}`,{redirect:'manual'});
+  const location=new URL(start.headers.get('location'));
+  assert.equal(location.hostname,'accounts.feishu.cn');
+  assert.equal(location.searchParams.get('client_id'),'test');
+  const state=location.searchParams.get('state');
+  const cookie=start.headers.get('set-cookie').split(';')[0];
+  const callback=`/api/auth/feishu/callback?state=${state}&code=server-issued-code`;
+  const wrong=await realFetch(origin+callback,{redirect:'manual'});
+  assert.equal(wrong.status,400);
+  loginMobile='+8613900000002';
+  const complete=await realFetch(origin+callback,{redirect:'manual',headers:{cookie}});
+  const target=complete.headers.get('location');
+  assert.ok(target.includes(`/h5/#/v/${id}?loginCode=`));
+  assert.ok(!target.includes('13900000002'));
+  const code=target.split('loginCode=')[1];
+  const exchange=async(cookieValue)=>realFetch(origin+'/api/auth/feishu/exchange',{method:'POST',headers:{'Content-Type':'application/json',cookie:cookieValue},body:JSON.stringify({sessionId:id,code})}).then(r=>r.json());
+  assert.notEqual((await exchange('')).code,0);
+  const auth=await exchange(cookie);
+  assert.equal(auth.code,0);
+  const me=(await api(`/api/sessions/${id}/me`,undefined,auth.data.authToken)).data;
+  assert.equal(me.name,'李客户');
+  assert.deepEqual(me.records.map(r=>r.recordId),['login-l']);
+  assert.notEqual((await exchange(cookie)).code,0);
+  assert.equal((await realFetch(origin+callback,{redirect:'manual',headers:{cookie}})).status,400);
+  process.env.FEISHU_OAUTH_ENABLED='false';
+});
+
+test('hybrid phone matching is rate limited without exposing the participant directory', async () => {
+  writtenRecords.set('rate-l',{姓名:'李客户',手机号码:'13900000002'});
+  const created=await api('/api/sessions',{...rowsConfig(['rate-l']),identityMode:'hybrid'});
+  const id=created.data.sessionId;
+  for(let i=0;i<30;i++) assert.notEqual((await api(`/api/sessions/${id}/verify-identity`,{name:'不匹配',phone:'13900000000'})).code,0);
+  assert.match((await api(`/api/sessions/${id}/verify-identity`,{name:'李客户',phone:'13900000002'})).message,/频繁/);
+});
+
+test('hybrid Feishu authorization denial, missing phone, unmatched identity and expired states allow manual fallback', async () => {
+  process.env.FEISHU_OAUTH_ENABLED='true';
+  writtenRecords.set('login-fallback',{姓名:'李客户',手机号码:'13900000002'});
+  const created=await api('/api/sessions',{...rowsConfig(['login-fallback']),identityMode:'hybrid'});
+  const id=created.data.sessionId;
+  const origin=`http://127.0.0.1:${server.address().port}`;
+  for(const mode of ['denied','missing','unmatched','expired']) {
+    const start=await realFetch(origin+`/api/auth/feishu/start/${id}`,{redirect:'manual'});
+    const state=new URL(start.headers.get('location')).searchParams.get('state');
+    const cookie=start.headers.get('set-cookie').split(';')[0];
+    if(mode==='expired') db.prepare('UPDATE feishu_login_states SET expires_at=0 WHERE state_hash=?').run(createHash('sha256').update(state).digest('hex'));
+    loginMobile=mode==='missing'?'':'+8613900000009';
+    const result=await realFetch(origin+`/api/auth/feishu/callback?state=${state}&${mode==='denied'?'error=access_denied':'code=test-code'}`,{redirect:'manual',headers:{cookie}});
+    if(mode==='expired') assert.equal(result.status,400);
+    else {
+      assert.ok(result.headers.get('location').includes('loginError='));
+      assert.ok(!result.headers.get('location').includes('loginCode='));
+    }
+  }
+  const manual=await api(`/api/sessions/${id}/verify-identity`,{name:'李客户',phone:'13900000002'});
+  assert.equal(manual.code,0);
+  process.env.FEISHU_OAUTH_ENABLED='false';
 });
 
 after(async () => { global.fetch = realFetch; await new Promise(resolve => server.close(resolve)); db.close(); });

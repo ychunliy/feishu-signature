@@ -19,6 +19,8 @@ import './db';
 
 import sessionsRouter from './routes/sessions';
 import signRouter from './routes/sign';
+import feishuLoginRouter from './routes/feishu-login';
+import { protectSignature } from './services/signature-url';
 import { PUBLIC_URL } from './services/public-url';
 
 const app = express();
@@ -58,7 +60,7 @@ if (!fs.existsSync(uploadsDir)) {
 }
 
 // 托管上传的签名图片
-app.use('/uploads', express.static(uploadsDir));
+app.use('/uploads', protectSignature, express.static(uploadsDir));
 
 // 托管 H5 前端 (生产模式, 从 h5/dist 读取)
 const h5DistPath = path.resolve(SERVER_ROOT, '../h5/dist');
@@ -88,13 +90,14 @@ if (fs.existsSync(widgetDistPath)) {
 
 app.use('/api/sessions', sessionsRouter);
 app.use('/api/sign', signRouter);
+app.use('/api/auth/feishu', feishuLoginRouter);
 
 // ==================== 健康检查 ====================
 
 app.get('/health', (_req, res) => {
   res.json({
     status: 'ok',
-    version: '2026-12-10-row-signers',
+    version: '2026-12-12-hybrid-identity',
     publicUrl: PUBLIC_URL,
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),

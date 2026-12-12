@@ -38,7 +38,7 @@ export function resolveManualParticipants(input: unknown, single: boolean, verif
 }
 
 /** 每行独立签字，由服务器核实身份及记录归属。 */
-export async function resolveRowParticipants(appToken: string, tableId: string, recordIds: string[], pair: SignerFieldPair): Promise<Signer[]> {
+export async function resolveRowParticipants(appToken: string, tableId: string, recordIds: string[], pair: SignerFieldPair, preserveRowOrder = false): Promise<Signer[]> {
   if (!appToken || !tableId || !Array.isArray(recordIds) || !recordIds.length || recordIds.length > 1000 || recordIds.some(id => typeof id !== 'string' || !id)) throw new Error('逐行会签支持1至1000条记录');
   if (!pair || typeof pair.nameField !== 'string' || typeof pair.phoneField !== 'string' || pair.nameField === pair.phoneField) throw new Error('请选择独立的姓名列和手机号列');
   const token = await getTenantAccessToken();
@@ -58,7 +58,8 @@ export async function resolveRowParticipants(appToken: string, tableId: string, 
     }));
     signers.push(...batch);
   }
-  return sortSigners(signers);
+  // Promise.all preserves the supplied view order, even when reads finish out of order.
+  return preserveRowOrder ? signers : sortSigners(signers);
 }
 
 /** 兼容旧版同一行多组字段的确认单。 */

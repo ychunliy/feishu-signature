@@ -9,8 +9,10 @@ import { Router, type Request, type Response } from 'express';
 import path from 'path';
 import { randomUUID } from 'crypto';
 import db from '../db';
-import { requireSigner } from '../services/auth';
+import { requireSigner, getIdentitySignerIds } from '../services/auth';
 import { pendingPredecessor } from '../services/workflow';
+import { waitingMessage } from '../services/identity';
+import { signatureUrl } from '../services/signature-url';
 import type { Signer, SignMode } from '../../../../shared/types';
 import fs from 'fs';
 import {
@@ -23,7 +25,6 @@ import {
 } from '../db';
 import { uploadFile, updateRecord, getFields } from '../services/bitable';
 import { getTenantAccessToken } from '../services/feishu-token';
-import { PUBLIC_URL as BASE_URL } from '../services/public-url';
 import type {
   SubmitSignatureRequest,
   SubmitSignatureResponse,
@@ -102,6 +103,7 @@ router.post('/:sessionId/sign', async (req: Request, res: Response) => {
       return;
     }
 
+    requireSigner(req, row, body.signerId);
     // 验证 recordId 属于该会话
     const recordIds = JSON.parse(row.record_ids) as string[];
     if (!recordIds.includes(body.recordId)) {
@@ -127,9 +129,8 @@ router.post('/:sessionId/sign', async (req: Request, res: Response) => {
       return;
     }
 
-    requireSigner(req, row, body.signerId);
     const previous = pendingPredecessor(row.sign_mode as SignMode, JSON.parse(row.signers) as Signer[], getSignRecordsBySession(sessionId), signRecord.signer_id || '');
-    if (previous) throw new Error(`请等待${previous.name}完成签字`);
+    if (previous) throw new Error(waitingMessage(row, previous.name));
     if (!/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(body.signatureData)) throw new Error('签名必须为PNG图片');
     const image = Buffer.from(body.signatureData.split(',')[1], 'base64');
     if (image.length > 2 * 1024 * 1024 || image.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') throw new Error('签名图片无效或超过2MB');
@@ -147,7 +148,7 @@ router.post('/:sessionId/sign', async (req: Request, res: Response) => {
       const latest = getSignRecord(sessionId, body.recordId, body.signerId);
       if (!latest || latest.status === 'signed') throw new Error('该记录已签字，请勿重复提交');
       const waiting = pendingPredecessor(row.sign_mode as SignMode, JSON.parse(row.signers) as Signer[], getSignRecordsBySession(sessionId), latest.signer_id || '');
-      if (waiting) throw new Error(`请等待${waiting.name}完成签字`);
+      if (waiting) throw new Error(waitingMessage(row, waiting.name));
       fs.writeFileSync(filePath, image);
       updateSignRecordStatus(signRecord.id, 'signed', filePath, signedAt);
     })();
@@ -229,9 +230,13 @@ router.post('/:sessionId/sign', async (req: Request, res: Response) => {
         r => r.record_id !== body.recordId && r.status !== 'signed'
       );
     }
+    if (row.identity_mode === 'hybrid' && row.verify_identity) {
+      const ids = getIdentitySignerIds(req, row);
+      hasMoreRecords = getSignRecordsBySession(sessionId).some(r => ids.includes(r.signer_id || '') && r.status !== 'signed');
+    }
 
     // 构建回执 URL
-    const receiptUrl = `${BASE_URL}/uploads/${fileName}`;
+    const receiptUrl = signatureUrl(row, fileName);
 
     const response: SubmitSignatureResponse = {
       success: true,

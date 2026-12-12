@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 require('dotenv').config({ path: path.resolve(__dirname, '../packages/server/.env') });
 const { normalizePublicUrl } = require('../packages/server/dist/packages/server/src/services/public-url');
-const target = { appToken: 'K2ZubErWjaCrD1sIDjbcwOlKnxr', tableId: 'tbl9nr8g2C37AfPM' };
+const target = { appToken: process.env.CHECK_APP_TOKEN || 'NHA4bp7eSaA6W1szKMVcrp8xnjc', tableId: process.env.CHECK_TABLE_ID || 'tblJ8I1x9bNXpsqa' };
 const args = new Set(process.argv.slice(2));
 async function main() {
   const publicUrl = normalizePublicUrl(process.env.BASE_URL || '', true);
@@ -14,6 +14,20 @@ async function main() {
   if (!fs.existsSync(h5)) throw new Error('缺少 H5 构建文件');
   console.log('公网地址、应用凭证格式和 H5 文件检查通过：' + publicUrl);
   if (args.has('--local')) return;
+  if (args.has('--public')) {
+    const healthResponse = await fetch(publicUrl + '/health', { signal: AbortSignal.timeout(15000) });
+    if (!healthResponse.ok) throw new Error('公网健康检查 HTTP ' + healthResponse.status);
+    const health = await healthResponse.json();
+    if (health.status !== 'ok' || health.version !== '2026-12-12-hybrid-identity' || health.publicUrl !== publicUrl) throw new Error('公网服务版本或 BASE_URL 不匹配');
+    const page = await fetch(publicUrl + '/h5/', { signal: AbortSignal.timeout(15000) });
+    if (!page.ok) throw new Error('公网 H5 页面无法访问');
+    const html = await page.text();
+    const script = html.match(/<script[^>]+src="([^"]+)"/);
+    if (!script) throw new Error('公网 H5 页面缺少脚本');
+    const asset = await fetch(new URL(script[1], publicUrl + '/h5/'), { signal: AbortSignal.timeout(15000) });
+    if (!asset.ok || !/javascript/.test(asset.headers.get('content-type') || '')) throw new Error('公网 H5 脚本无法加载');
+    console.log('公网版本、H5 页面和脚本检查通过');
+  }
   async function json(url, options) {
     const response = await fetch(url, { ...options, signal: AbortSignal.timeout(15000) });
     if (!response.ok) throw new Error('飞书接口 HTTP ' + response.status);
@@ -36,18 +50,6 @@ async function main() {
   if (!items.some(f => f.field_name === '签名图片' && f.type === 17)) throw new Error('请将「签名图片」配置为附件字段');
   console.log('回写字段名称和类型检查通过（未执行写入）');
   console.log('多人模式从表格的姓名、手机号列读取名单，在插件中勾选签字人；无需短信或通讯录手机号权限。');
-  if (args.has('--public')) {
-    const health = await fetch(publicUrl + '/health', { signal: AbortSignal.timeout(15000) }).then(r => r.json());
-    if (health.version !== '2026-12-10-row-signers' || health.publicUrl !== publicUrl) throw new Error('公网服务版本或 BASE_URL 不匹配');
-    const page = await fetch(publicUrl + '/h5/', { signal: AbortSignal.timeout(15000) });
-    if (!page.ok) throw new Error('公网 H5 页面无法访问');
-    const html = await page.text();
-    const script = html.match(/<script[^>]+src="([^"]+)"/);
-    if (!script) throw new Error('公网 H5 页面缺少脚本');
-    const asset = await fetch(new URL(script[1], publicUrl + '/h5/'), { signal: AbortSignal.timeout(15000) });
-    if (!asset.ok || !/javascript/.test(asset.headers.get('content-type') || '')) throw new Error('公网 H5 脚本无法加载');
-    console.log('公网版本、H5 页面和脚本检查通过');
-  }
   console.log('检查完成。手机扫码签名及实际回写，仍需创建新确认单进行验证。');
 }
 main().catch(error => { console.error('检查未通过：' + error.message); process.exitCode = 1; });

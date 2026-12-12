@@ -73,6 +73,24 @@ export async function getTableList(): Promise<ITable[]> {
   } as ITable))
 }
 
+export async function getRowOrderViews(tableId: string): Promise<{ id: string; name: string }[]> {
+  const bitable = await getBitable()
+  const table = (await bitable.base.getTableList()).find(t => t.id === tableId)
+  if (!table) throw new Error('找不到当前数据表，请重新读取名单')
+  return (await table.getViewMetaList()).filter(v => v.type === 1).map(v => ({ id: v.id, name: v.name }))
+}
+
+/** The active view can be the plugin itself; use the chosen grid view. */
+export async function getRecordIdsInViewOrder(tableId: string, viewId: string): Promise<string[]> {
+  const bitable = await getBitable()
+  const table = (await bitable.base.getTableList()).find(t => t.id === tableId)
+  if (!table) throw new Error('找不到当前数据表，请重新读取名单')
+  const view = await table.getViewById(viewId)
+  if (await view.getType() !== 1) throw new Error('请选择表格视图作为签字顺序来源')
+  const ids = await view.getVisibleRecordIdList()
+  return [...new Set(ids.filter((id): id is string => typeof id === 'string' && !!id))]
+}
+
 export async function getCurrentTable(): Promise<ITable> {
   const selection = await getSelection()
   const tables = await getTableList()

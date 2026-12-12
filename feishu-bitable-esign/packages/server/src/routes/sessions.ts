@@ -11,7 +11,6 @@
  */
 import { Router, type Request, type Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
-import path from 'path';
 import {
   getSession,
   createSession,
@@ -24,7 +23,10 @@ import {
   type SessionRow,
 } from '../db';
 import db from '../db';
-import { authorizeSigner, requireSigner } from '../services/auth';
+import { authorizeSigner, requireSigner, getIdentitySignerIds, issueIdentityToken, matchIdentity, limit, issueManagementToken, isSessionManager } from '../services/auth';
+import { ownRecords, mySignerIds, activeSession } from '../services/identity';
+import { feishuLoginEnabled } from './feishu-login';
+import { signatureUrl as makeSignatureUrl } from '../services/signature-url';
 import { resolveParticipants, resolveTableParticipants, resolveManualParticipants, resolveRowParticipants } from '../services/participants';
 import { maskPhone, pendingPredecessor } from '../services/workflow';
 import type { SignMode } from '../../../../shared/types';
@@ -46,6 +48,7 @@ import type {
 } from '../../../../shared/types';
 
 const router = Router();
+router.use((_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
 
 // ==================== 辅助函数 ====================
 
@@ -118,9 +121,9 @@ function transformRecordData(
  */
 router.post('/participants', async (req, res) => {
   try {
-    const { appToken, tableId, recordIds, personField, signerFields, participantMode, rowSignerFields } = req.body;
+    const { appToken, tableId, recordIds, personField, signerFields, participantMode, rowSignerFields, signMode } = req.body;
     const signers = participantMode === 'rows'
-      ? await resolveRowParticipants(appToken, tableId, recordIds, rowSignerFields)
+      ? await resolveRowParticipants(appToken, tableId, recordIds, rowSignerFields, signMode === 'sequential')
       : signerFields !== undefined || !personField
       ? await resolveTableParticipants(appToken, tableId, recordIds, signerFields)
       : await resolveParticipants(appToken, tableId, recordIds, personField);
@@ -134,6 +137,7 @@ router.post('/', async (req: Request, res: Response) => {
     if (!body.appToken || !body.tableId || !Array.isArray(body.recordIds) || !body.recordIds.length) throw new Error('请选择数据表及待签字记录');
     if (!['single','multi','sequential'].includes(body.signMode)) throw new Error('签字模式无效');
     if (!body.formName?.trim()) throw new Error('请输入确认单名称');
+    if (body.identityMode !== undefined && !['hybrid', 'legacy'].includes(body.identityMode)) throw new Error('身份核对方式无效');
     const rowMode = body.participantMode === 'rows';
     const maxRecords = rowMode ? 1000 : 100;
     if (body.recordIds.length > maxRecords || body.recordIds.some(id => typeof id !== 'string' || !id)) throw new Error(`每份确认单支持1至${maxRecords}条记录`);
@@ -142,7 +146,7 @@ router.post('/', async (req: Request, res: Response) => {
     let signers: Signer[];
     if (body.participantMode !== undefined && !['manual','rows'].includes(body.participantMode)) throw new Error('签字人配置方式无效');
     if (rowMode) {
-      signers = await resolveRowParticipants(body.appToken, body.tableId, body.recordIds, body.rowSignerFields!);
+      signers = await resolveRowParticipants(body.appToken, body.tableId, body.recordIds, body.rowSignerFields!, body.signMode === 'sequential');
       if (body.rowSignerIds !== undefined) {
         if (!Array.isArray(body.rowSignerIds) || !body.rowSignerIds.length || body.rowSignerIds.length > 1000 || body.rowSignerIds.some(id => typeof id !== 'string' || !id)) throw new Error('请至少勾选一位签字人，最多1000位');
         const chosen = new Set(body.rowSignerIds);
@@ -203,6 +207,7 @@ router.post('/', async (req: Request, res: Response) => {
         access_token: null, phone_field: null, status_field: body.writebackConfig?.statusField || '签字状态',
         signature_field: body.writebackConfig?.signatureField || '签名图片', created_at: now.toISOString(), expires_at: expiresAt.toISOString(),
       });
+      db.prepare('UPDATE sessions SET identity_mode=? WHERE id=?').run(body.identityMode || 'hybrid', sessionId);
       for (const signer of signers) for (const recordId of rowMode ? [signer.recordId!] : recordIds) {
         createSignRecord({
         id: uuidv4(), session_id: sessionId, record_id: recordId, signer_id: signer.id, status: 'pending',
@@ -210,7 +215,7 @@ router.post('/', async (req: Request, res: Response) => {
       });
       }
     })();
-    sendSuccess<CreateSessionResponse>(res, { sessionId, qrCodeUrl, shareUrl });
+    sendSuccess<CreateSessionResponse>(res, { sessionId, qrCodeUrl, shareUrl, managementToken: issueManagementToken(getSession(sessionId)!) });
   } catch (err) { sendError(res, err instanceof Error ? err.message : '创建会话失败'); }
 });
 
@@ -229,6 +234,24 @@ router.get('/:sessionId', (req: Request, res: Response) => {
 
     if (new Date(row.expires_at).getTime() <= Date.now()) throw new Error('会话已过期');
     const session = parseSessionRow(row);
+
+    if (row.identity_mode === 'hybrid' && row.verify_identity) {
+      const ids = getIdentitySignerIds(req, row);
+      const records = ownRecords(row, ids);
+      const own = session.signers.filter(s => ids.includes(s.id));
+      sendSuccess(res, {
+        sessionId, formName: row.form_name, tableName: row.table_name, signMode: row.sign_mode,
+        verifyIdentity: true, identityMode: 'hybrid', feishuLoginEnabled: feishuLoginEnabled(), identityVerified: ids.length > 0,
+        fields: ids.length ? session.fields_config : [], recordIds: [...new Set(records.map(r => r.recordId))],
+        signers: own.map(s => {
+          const mine = records.filter(r => r.signerId === s.id);
+          return { id: s.id, name: s.name, maskedPhone: maskPhone(s.phone || ''), isSigned: mine.length > 0 && mine.every(r => r.isSigned),
+            canSign: mine.some(r => r.canSign), waitingFor: mine.find(r => r.waitingFor)?.waitingFor };
+        }),
+        allSigned: records.length > 0 && records.every(r => r.isSigned), createdAt: row.created_at, expiresAt: row.expires_at,
+      });
+      return;
+    }
 
     sendSuccess(res, {
       sessionId: session.id,
@@ -264,6 +287,7 @@ router.post('/:sessionId/verify-phone', (req, res) => {
   try {
     const row = getSession(req.params.sessionId);
     if (!row || new Date(row.expires_at).getTime() <= Date.now()) throw new Error('会话不存在或已过期');
+    if (row.identity_mode === 'hybrid' && row.verify_identity) throw new Error('请使用本人姓名和完整手机号核对');
     const signers = JSON.parse(row.signers) as Signer[];
     const signer = row.verify_identity ? signers.find(s => s.id === req.body.signerId) : signers[0];
     if (!signer) throw new Error('请选择签字人');
@@ -279,10 +303,35 @@ router.post('/:sessionId/verify-phone', (req, res) => {
   } catch (err) { sendError(res, err instanceof Error ? err.message : '验证失败'); }
 });
 
+/** The public scanner never receives a directory of names or phone numbers. */
+router.post('/:sessionId/verify-identity', (req, res) => {
+  try {
+    const row = activeSession(req.params.sessionId);
+    if (!row.verify_identity || row.identity_mode !== 'hybrid') throw new Error('此确认单不支持该核对方式');
+    limit(`identity:${row.id}:${req.ip}`, 30, 300000);
+    const signers = matchIdentity(row, req.body.phone, typeof req.body.name === 'string' ? req.body.name : '');
+    const authToken = issueIdentityToken(row, signers.map(s => s.id));
+    sendSuccess(res, { authToken });
+  } catch (e) { sendError(res, e instanceof Error ? e.message : '核对失败'); }
+});
+
+router.get('/:sessionId/me', (req, res) => {
+  try {
+    const row = activeSession(req.params.sessionId);
+    const ids = mySignerIds(req, row);
+    const signer = (JSON.parse(row.signers) as Signer[]).find(s => s.id === ids[0])!;
+    sendSuccess(res, { signerId: signer.id, name: signer.name, phone: maskPhone(signer.phone || ''), records: ownRecords(row, ids) });
+  } catch (e) { sendError(res, e instanceof Error ? e.message : '获取本人记录失败'); }
+});
+
 router.get('/:sessionId/my-records', (req, res) => {
   try {
     const row = getSession(req.params.sessionId);
     if (!row || new Date(row.expires_at).getTime() <= Date.now()) throw new Error('会话不存在或已过期');
+    if (row.identity_mode === 'hybrid' && row.verify_identity) {
+      sendSuccess(res, ownRecords(row, mySignerIds(req, row)));
+      return;
+    }
     const signerId = String(req.query.signerId || '');
     requireSigner(req, row, signerId);
     sendSuccess(res, getSignRecordsBySigner(row.id, signerId).map(r => ({ recordId: r.record_id, isSigned: r.status === 'signed', signedAt: r.signed_at || undefined })));
@@ -366,24 +415,25 @@ router.get(
       // 已签字时返回签名图片 URL
       const signatureUrl =
         isSigned && signRecord.signature_path
-          ? `${BASE_URL}/uploads/${path.basename(signRecord.signature_path)}`
+          ? makeSignatureUrl(row, signRecord.signature_path)
           : undefined;
 
       // 会签模式: 获取该记录的所有签字人状态
       let allSigners: SignerStatus[] | undefined;
       if (session.sign_mode !== 'single') {
-        const allRecords = getSignRecordsByRecord(sessionId, recordId);
+        const allRecords = getSignRecordsByRecord(sessionId, recordId).filter(r => row.identity_mode !== 'hybrid' || !row.verify_identity || getIdentitySignerIds(req, row).includes(r.signer_id || ''));
         allSigners = allRecords.sort((a,b) => session.signers.findIndex(s => s.id === a.signer_id) - session.signers.findIndex(s => s.id === b.signer_id)).map(r => ({
           signerId: r.signer_id || '',
           name: r.signer_name || '',
           isSigned: r.status === 'signed',
           signedAt: r.signed_at || undefined,
           signatureUrl: r.signature_path
-            ? `${BASE_URL}/uploads/${path.basename(r.signature_path)}`
+            ? makeSignatureUrl(row, r.signature_path)
             : undefined,
         }));
       }
 
+      const previous = pendingPredecessor(session.sign_mode as SignMode, session.signers, getSignRecordsBySession(sessionId), signRecord.signer_id || '');
       const detail: SessionDetail & { signatureUrl?: string } = {
         sessionId,
         formName: session.form_name,
@@ -397,8 +447,8 @@ router.get(
         signedAt: signRecord.signed_at || undefined,
         allSigners,
         signatureUrl,
-        canSign: !pendingPredecessor(session.sign_mode as SignMode, session.signers, getSignRecordsBySession(sessionId), signRecord.signer_id || ''),
-        waitingFor: pendingPredecessor(session.sign_mode as SignMode, session.signers, getSignRecordsBySession(sessionId), signRecord.signer_id || '')?.name,
+        canSign: !isSigned && !previous,
+        waitingFor: previous ? (row.identity_mode === 'hybrid' ? '前序签字人' : previous.name) : undefined,
       };
 
       sendSuccess(res, detail);
@@ -428,6 +478,12 @@ router.get('/:sessionId/status', (req: Request, res: Response) => {
 
     const session = parseSessionRow(row);
     const signRecords = getSignRecordsBySession(sessionId);
+    if (row.identity_mode === 'hybrid' && row.verify_identity && !isSessionManager(req, row)) {
+      const mine = ownRecords(row, mySignerIds(req, row));
+      sendSuccess(res, { sessionId, totalRecords: mine.length, signedCount: mine.filter(r => r.isSigned).length,
+        records: mine.map(r => ({ recordId: r.recordId, status: r.isSigned ? 'signed' : 'pending', signedAt: r.signedAt, canSign: r.canSign, waitingFor: r.waitingFor })) });
+      return;
+    }
 
     // 会签模式: 每条记录可能有多个签字人
     if (session.sign_mode !== 'single') {
@@ -445,7 +501,7 @@ router.get('/:sessionId/status', (req: Request, res: Response) => {
           waitingFor: pendingPredecessor(session.sign_mode as SignMode, session.signers, signRecords, r.signer_id || '')?.name,
           signedAt: r.signed_at || undefined,
           signatureUrl: r.signature_path
-            ? `${BASE_URL}/uploads/${path.basename(r.signature_path)}`
+            ? makeSignatureUrl(row, r.signature_path)
             : undefined,
         });
       }
@@ -479,7 +535,7 @@ router.get('/:sessionId/status', (req: Request, res: Response) => {
       signedAt: r.signed_at || undefined,
       signerName: r.signer_name || undefined,
       signatureUrl: r.signature_path
-        ? `${BASE_URL}/uploads/${path.basename(r.signature_path)}`
+        ? makeSignatureUrl(row, r.signature_path)
         : undefined,
     }));
 

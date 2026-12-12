@@ -73,6 +73,7 @@ function addColumnIfNotExists(table: string, column: string, type: string): void
 addColumnIfNotExists('sessions', 'phone_field', 'TEXT');
 addColumnIfNotExists('sessions', 'status_field', 'TEXT');
 addColumnIfNotExists('sessions', 'signature_field', 'TEXT');
+addColumnIfNotExists('sessions', 'identity_mode', "TEXT NOT NULL DEFAULT 'legacy'");
 
 // 迁移 sign_records 表
 addColumnIfNotExists('sign_records', 'signer_id', 'TEXT');
@@ -81,6 +82,7 @@ addColumnIfNotExists('sign_records', 'signer_id', 'TEXT');
 
 /** sessions 表行类型 */
 export interface SessionRow {
+  identity_mode: 'hybrid' | 'legacy';
   id: string;
   app_token: string;
   table_id: string;
@@ -297,6 +299,21 @@ export function markRecordViewed(
 }
 
 db.exec(`
+  CREATE TABLE IF NOT EXISTS identity_auth (
+    token_hash TEXT PRIMARY KEY, session_id TEXT NOT NULL, signer_ids TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS session_managers (
+    token_hash TEXT PRIMARY KEY, session_id TEXT NOT NULL, expires_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS feishu_login_states (
+    state_hash TEXT PRIMARY KEY, session_id TEXT NOT NULL, browser_hash TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL, expires_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS feishu_login_results (
+    code_hash TEXT PRIMARY KEY, session_id TEXT NOT NULL, browser_hash TEXT NOT NULL,
+    signer_ids TEXT NOT NULL, expires_at INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS signer_auth (
     token_hash TEXT PRIMARY KEY, session_id TEXT NOT NULL, signer_id TEXT NOT NULL,
     expires_at INTEGER NOT NULL
