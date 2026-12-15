@@ -37,6 +37,12 @@ export interface WritebackConfig {
   statusField: string
   /** 签名图片附件字段名 */
   signatureField: string
+  /** 创建时自动补齐并复用「签字二维码」和「在线签字」列 */
+  autoCreateEntryFields?: boolean
+  /** 可选：创建时将签字二维码写入专用附件列 */
+  qrCodeField?: string
+  /** 可选：创建时将在线签字地址写入超链接或文本列 */
+  signLinkField?: string
 }
 
 /** 创建签名会话请求 (Widget -> Server) */
@@ -85,6 +91,7 @@ export interface SessionInfo {
   signMode: SignMode
   verifyIdentity: boolean
   identityMode?: 'hybrid' | 'legacy'
+  smsRequired?: boolean
   feishuLoginEnabled?: boolean
   identityVerified?: boolean
   allSigned?: boolean
@@ -102,6 +109,16 @@ export interface CreateSessionResponse {
   shareUrl: string
   /** 仅创建端保存，不能放进签字链接 */
   managementToken?: string
+  entryWriteback?: EntryWritebackResult
+}
+
+/** 创建时签字入口写入结果；失败时可由创建端重试同一会话 */
+export interface EntryWritebackResult {
+  success: boolean
+  totalRecords: number
+  writtenRecords: number
+  failedRecords: number
+  message: string
 }
 
 /** 签字人验证结果 */
@@ -128,6 +145,7 @@ export interface SignerRecordItem {
 export interface VerifyPhoneRequest {
   signerId: string
   phone: string
+  code?: string
 }
 
 /** 手机号验证响应 (Server -> H5) */

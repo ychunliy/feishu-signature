@@ -9,18 +9,38 @@ const { sortSigners, pendingPredecessor } = require('../dist/packages/server/src
 const { authorizeSigner, requireSigner } = require('../dist/packages/server/src/services/auth');
 const { normalizePublicUrl } = require('../dist/packages/server/src/services/public-url');
 const realFetch = global.fetch;
+const smsMessages = [];
+let smsProviderFailure = false, smsProviderDelay;
+process.env.SMS_VERIFICATION_ENABLED = 'false';
 const people = { ou_z: { name: '张三', mobile: '+8613800000001' }, ou_l: { name: '李四', mobile: '+8613800000002' } };
 let uploadedCount = 0;
 let failWriteback = false;
 let failRecordRead = false;
 let contactRequests = 0;
+const failedEntryRecords = new Set();
+const entryUploads = [];
+let failEntryUpload = false;
+let paginatedFields = false;
+const entryUpdates = [];
+const hiddenEntryFields = new Set();
+const createdEntryFields = [];
+let failFieldCreation = false, fieldCreationRace = false;
 let loginMobile = '+8613900000002';
-const extraFields = [{ field_name: '姓名', field_id: 'name', type: 3 }, { field_name: '手机号码', field_id: 'phone', type: 1 }, { field_name: '签字人2', field_id: 'name2', type: 1 }, { field_name: '手机号2', field_id: 'phone2', type: 13 }];
+const extraFields = [{ field_name: '姓名', field_id: 'name', type: 3 }, { field_name: '手机号码', field_id: 'phone', type: 1 }, { field_name: '签字人2', field_id: 'name2', type: 1 }, { field_name: '手机号2', field_id: 'phone2', type: 13 },
+  { field_name: '签字二维码', field_id: 'qr', type: 17 }, { field_name: '在线签字', field_id: 'link', type: 15 }, { field_name: '签字链接文本', field_id: 'link-text', type: 1 }];
 const tableFields = [{ nameField: '姓名', phoneField: '手机号码' }, { nameField: '签字人2', phoneField: '手机号2' }];
 const writtenRecords = new Map();
 global.fetch = async (url, options = {}) => {
   if (String(url).startsWith('http://127.0.0.1:')) return realFetch(url, options);
   const value = String(url);
+  if (value === 'https://dysmsapi.aliyuncs.com/') {
+    const params = Object.fromEntries(new URLSearchParams(options.body));
+    assert.equal(params.Action, 'SendSms'); assert.equal(params.TemplateCode, 'SMS_TEST');
+    assert.ok(params.Signature); assert.equal(options.method, 'POST');
+    smsMessages.push({phone:params.PhoneNumbers,code:JSON.parse(params.TemplateParam).code});
+    if (smsProviderDelay) await smsProviderDelay;
+    return Response.json({Code:smsProviderFailure ? 'isv.BUSINESS_LIMIT_CONTROL' : 'OK'});
+  }
   if (value.includes('tenant_access_token')) return Response.json({ code: 0, tenant_access_token: 'token', expire: 7200 });
   if (value.includes('/oauth/v3/token')) {
     const body = Object.fromEntries(new URLSearchParams(options.body));
@@ -30,8 +50,30 @@ global.fetch = async (url, options = {}) => {
   }
   if (value.includes('/authen/v1/user_info')) return Response.json({ code: 0, data: { name: '飞书昵称不会用作匹配', mobile: loginMobile } });
   if (value.includes('/contact/v3/users/')) { contactRequests++; return Response.json({ code: 0, data: { user: people[value.split('/users/')[1].split('?')[0]] } }); }
-  if (value.includes('/fields')) return Response.json({ code: 0, data: { items: [...extraFields, { field_name: '签字人', field_id: 'person', type: 11 }, { field_name: '签字状态', field_id: 'status', type: 1 }, { field_name: '签名图片', field_id: 'images', type: 17 }] } });
+  if (value.includes('/fields')) {
+    if (options.method === 'POST') {
+      const field = JSON.parse(options.body);
+      assert.ok([15,17].includes(field.type));
+      if (failFieldCreation) return Response.json({ code: 91403, msg: 'no permission' });
+      assert.ok(hiddenEntryFields.has(field.field_name), 'never create an existing column');
+      hiddenEntryFields.delete(field.field_name);
+      createdEntryFields.push(field);
+      if (fieldCreationRace) return Response.json({ code: 1254018, msg: 'already exists' });
+      return Response.json({ code: 0, data: { field: { ...field, field_id: 'created' } } });
+    }
+    const items = [...extraFields, { field_name: '签字人', field_id: 'person', type: 11 }, { field_name: '签字状态', field_id: 'status', type: 1 }, { field_name: '签名图片', field_id: 'images', type: 17 }].filter(f => !hiddenEntryFields.has(f.field_name));
+    if (paginatedFields) {
+      assert.equal(new URL(value).searchParams.get('page_size'), '100');
+      const second = new URL(value).searchParams.get('page_token') === 'next-fields';
+      return Response.json({ code: 0, data: { items: second ? items.filter(f => ['签字二维码','在线签字'].includes(f.field_name)) : items.filter(f => !['签字二维码','在线签字'].includes(f.field_name)), has_more: !second, page_token: second ? undefined : 'next-fields' } });
+    }
+    return Response.json({ code: 0, data: { items } });
+  }
   if (value.includes('/medias/upload_all')) {
+    if (options.body.get('file_name').startsWith('sign-qr-')) {
+      if (failEntryUpload) return Response.json({ code: 1, msg: '模拟二维码上传失败' });
+      entryUploads.push({ parent: options.body.get('parent_node'), buffer: Buffer.from(await options.body.get('file').arrayBuffer()), fileName: options.body.get('file_name') });
+    }
     if (failWriteback) return Response.json({ code: 1, msg: '模拟上传失败' });
     return Response.json({ code: 0, data: { file_token: `file_${++uploadedCount}` } });
   }
@@ -39,7 +81,14 @@ global.fetch = async (url, options = {}) => {
     if (failRecordRead) return Response.json({ code: 91403, msg: '模拟表格访问权限不足' });
     const recordId = value.split('/records/')[1];
     const fields = writtenRecords.get(recordId) || { 签字人: [{ id: 'ou_z' }, { id: 'ou_l' }], 姓名: '测试记录', 签名图片: [{ file_token: 'existing_attachment' }] };
-    if (options.method === 'PUT') writtenRecords.set(recordId, { ...fields, ...JSON.parse(options.body).fields });
+    if (options.method === 'PUT') {
+      const updates = JSON.parse(options.body).fields;
+      if (Object.keys(updates).some(name => ['签字二维码', '在线签字', '签字链接文本'].includes(name))) {
+        entryUpdates.push({ recordId, fields: updates });
+        if (failedEntryRecords.has(recordId)) return Response.json({ code: 91403, msg: '模拟签字入口编辑权限不足' });
+      }
+      writtenRecords.set(recordId, { ...fields, ...updates });
+    }
     return Response.json({ code: 0, data: { record: { fields: writtenRecords.get(recordId) || fields } } });
   }
   throw new Error(`Unexpected external request: ${value}`);
@@ -135,7 +184,7 @@ test('four modes, full phone matching, scoped authorization and sequence enforce
   assert.match((await api(`/api/sessions/${sid}/verify-phone`, { signerId: 'ou_z', phone: '13800000001' })).message, /等待李四/);
   // Seed authorization only in isolated test storage to exercise a direct bypass attempt.
   const token = 'second-signer-test-token';
-  db.prepare('INSERT INTO signer_auth VALUES(?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), sid, 'ou_z', Date.now() + 300000);
+  db.prepare('INSERT INTO signer_auth(token_hash,session_id,signer_id,expires_at) VALUES(?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), sid, 'ou_z', Date.now() + 300000);
   assert.match((await api(`/api/sign/${sid}/sign`, sign('ou_z'), token)).message, /等待李四/);
   const first = await api(`/api/sessions/${sid}/verify-phone`, { signerId: 'ou_l', phone: '13800000002' });
   assert.equal((await api(`/api/sign/${sid}/sign`, sign('ou_l'), first.data.authToken)).code, 0);
@@ -180,7 +229,7 @@ test('directory phones are authoritative, masked and require permissions; plain 
   } finally { people.ou_l.mobile = mobile; }
   await ready;
   const removed = await realFetch('http://127.0.0.1:' + server.address().port + path.replace('verify-phone','send-code'), { method: 'POST' });
-  assert.equal(removed.status, 404);
+  assert.equal((await removed.json()).message, '短信验证未启用');
 });
 
 test('sequential signing unlocks only after every record of the previous signer is signed', async () => {
@@ -189,7 +238,7 @@ test('sequential signing unlocks only after every record of the previous signer 
   const id = session.data.sessionId;
   const authorize = signerId => {
     const token = `${id}:${signerId}`;
-    db.prepare('INSERT INTO signer_auth VALUES(?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), id, signerId, Date.now() + 300000);
+    db.prepare('INSERT INTO signer_auth(token_hash,session_id,signer_id,expires_at) VALUES(?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), id, signerId, Date.now() + 300000);
     return token;
   };
   const firstToken = authorize('ou_l');
@@ -210,7 +259,7 @@ test('simultaneous signers preserve every attachment during writeback', async ()
   const id = session.data.sessionId;
   const results = await Promise.all(['ou_z', 'ou_l'].map(signerId => {
     const token = `${id}:${signerId}`;
-    db.prepare('INSERT INTO signer_auth VALUES(?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), id, signerId, Date.now() + 300000);
+    db.prepare('INSERT INTO signer_auth(token_hash,session_id,signer_id,expires_at) VALUES(?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), id, signerId, Date.now() + 300000);
     return api(`/api/sign/${id}/sign`, { ...sign(signerId), recordId: 'concurrent' }, token);
   }));
   assert.ok(results.every(result => result.code === 0 && result.data.writebackSuccess));
@@ -291,7 +340,7 @@ test('table signer mappings reject invalid or incomplete cells and skip empty pa
   writtenRecords.set('invalid-table', { 姓名: '王客户', 手机号码: '13700000001' });
   assert.equal((await read()).data.length, 1);
   assert.notEqual((await api('/api/sessions/participants', { ...config, signerFields: [] })).code, 0);
-  assert.notEqual((await api('/api/sessions/participants', { ...config, signerFields: [{ nameField: '签字人', phoneField: '手机号码' }] })).code, 0);
+  assert.notEqual((await api('/api/sessions/participants', { ...config, signerFields: [{ nameField: '签名图片', phoneField: '手机号码' }] })).code, 0);
   assert.notEqual((await api('/api/sessions/participants', { ...config, signerFields: [tableFields[0], tableFields[0]] })).code, 0);
   for (const value of ['', 13700000001, '0001', '13700000001,13800000001']) {
     writtenRecords.get('invalid-table').手机号码 = value;
@@ -432,6 +481,74 @@ test('manual sequential signing enforces predecessor before phone verification a
 const rowsConfig = ids => ({ ...body('multi'), participantMode: 'rows', rowSignerFields: { nameField: '姓名', phoneField: '手机号码' }, recordIds: ids,
   fields: [...body('multi').fields, { id: 'phone', name: '手机号码', type: 1, selected: true, order: 1 }],
   signers: [{ id: 'forged', name: '伪造', phone: '13888888888', recordId: ids[1] }] });
+
+test('person name columns use display names and configured phones without contact access in both row modes', async () => {
+  const before = contactRequests;
+  const ids = ['person-z', 'person-l', 'person-z-repeat'];
+  const names = ['张三', 'GR品牌部-谢彦莹', '张三'];
+  for (const mode of ['multi', 'sequential']) {
+    ids.forEach((id, i) => writtenRecords.set(id, { 签字人: [{ id: i === 1 ? 'ou_l' : 'ou_z', name: ' ' + names[i] + ' ', en_name: 'Ignored' }], 手机号码: i === 1 ? '+86 13900000002' : '13900000001', 签字状态: '未签', 签名图片: [] }));
+    const config = { ...rowsConfig(ids), identityMode: 'hybrid', signMode: mode, rowSignerFields: { nameField: '签字人', phoneField: '手机号码' } };
+    const preview = await api('/api/sessions/participants', config);
+    assert.equal(preview.code, 0, preview.message);
+    if (mode === 'sequential') assert.deepEqual(preview.data.map(s => s.name), names);
+    else assert.deepEqual(preview.data.map(s => s.name), ['张三', '张三', 'GR品牌部-谢彦莹']);
+    assert.equal(new Set(preview.data.map(s => s.id)).size, 3);
+    const created = await api('/api/sessions', config);
+    assert.equal(created.code, 0, created.message);
+    const sid = created.data.sessionId;
+    const stored = JSON.parse(db.prepare('SELECT signers FROM sessions WHERE id=?').get(sid).signers);
+    assert.equal(stored.find(s => s.recordId === ids[0]).phone, '13900000001', 'must use table phone, not contact mobile');
+    assert.ok(stored.every(s => !s.userId));
+    assert.notEqual((await api(`/api/sessions/${sid}/verify-identity`, { name: '张三', phone: '13800000001' })).code, 0);
+    const auth = await api(`/api/sessions/${sid}/verify-identity`, { name: '张三', phone: '13900000001' });
+    assert.equal(auth.code, 0, auth.message);
+    const own = await api(`/api/sessions/${sid}/me`, undefined, auth.data.authToken);
+    assert.equal(own.code, 0);
+    assert.deepEqual(own.data.records.map(r => r.recordId).sort(), [ids[0], ids[2]].sort());
+    assert.notEqual((await api(`/api/sign/${sid}/sign`, { ...sign(stored[0].id), recordId: ids[1] }, auth.data.authToken)).code, 0);
+    const first = stored.find(s => s.recordId === ids[0]);
+    assert.equal((await api(`/api/sign/${sid}/sign`, { ...sign(first.id), recordId: ids[0] }, auth.data.authToken)).data.writebackSuccess, true);
+    assert.equal(writtenRecords.get(ids[0]).签字状态, '已签');
+    assert.equal(writtenRecords.get(ids[1]).签字状态, '未签');
+    assert.equal(writtenRecords.get(ids[2]).签字状态, '未签');
+  }
+  assert.equal(contactRequests, before);
+});
+
+test('person name columns reject multiple, missing and malformed people with row context', async () => {
+  const config = { ...rowsConfig(['person-valid', 'person-invalid']), rowSignerFields: { nameField: '签字人', phoneField: '手机号码' } };
+  writtenRecords.set('person-valid', { 签字人: [{ id: 'ou_z', name: '张三' }], 手机号码: '13900000001' });
+  for (const [value, message] of [
+    [[{ id: 'ou_z', name: '张三' }, { id: 'ou_l', name: '李四' }], /第2行.*只能选择一位/],
+    [[], /第2行.*姓名和完整11位手机号/], [null, /第2行.*姓名和完整11位手机号/],
+    [[{ id: 'ou_z' }], /第2行.*未读取到人员姓名/], [[{ name: '  ' }], /第2行.*未读取到人员姓名/],
+    [[null], /第2行.*未读取到人员姓名/], ['张三', /第2行.*人员数据无效/],
+    [[{ name: '张'.repeat(101) }], /第2行.*姓名和完整11位手机号/],
+  ]) {
+    writtenRecords.set('person-invalid', { 签字人: value, 手机号码: '13900000002' });
+    const count = db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n;
+    for (const path of ['/api/sessions/participants', '/api/sessions']) {
+      const result = await api(path, config);
+      assert.notEqual(result.code, 0);
+      assert.match(result.message, message);
+    }
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n, count);
+  }
+});
+
+test('legacy paired fields also accept one person display name and reject multiple people', async () => {
+  const before = contactRequests;
+  writtenRecords.set('person-pair', { 签字人: [{ id: 'ou_z', name: '人事行政部-曾娟' }], 手机号码: '13900000001' });
+  const config = { ...body('single'), recordIds: ['person-pair'], signerFields: [{ nameField: '签字人', phoneField: '手机号码' }], signers: [] };
+  const preview = await api('/api/sessions/participants', config);
+  assert.equal(preview.code, 0);
+  assert.equal(preview.data[0].name, '人事行政部-曾娟');
+  assert.equal((await api('/api/sessions', config)).code, 0);
+  writtenRecords.get('person-pair').签字人.push({ id: 'ou_l', name: '李四' });
+  assert.match((await api('/api/sessions/participants', config)).message, /只能选择一位/);
+  assert.equal(contactRequests, before);
+});
 
 test('row co-signing binds each signer to their own row and immediately writes only that row', async () => {
   const before = contactRequests;
@@ -759,6 +876,437 @@ test('hybrid Feishu authorization denial, missing phone, unmatched identity and 
   const manual=await api(`/api/sessions/${id}/verify-identity`,{name:'李客户',phone:'13900000002'});
   assert.equal(manual.code,0);
   process.env.FEISHU_OAUTH_ENABLED='false';
+});
+
+test('single signing writes QR and hyperlink into only the chosen row without changing signature or status', async () => {
+  const uploadBefore = entryUploads.length;
+  writtenRecords.set('entry-single', { 姓名: '张客户', 签字状态: '未签', 签名图片: [{ file_token: 'signature-kept' }], 签字二维码: [{ file_token: 'obsolete-qr' }] });
+  writtenRecords.set('entry-not-chosen', { 姓名: '其他人' });
+  const config = { ...manual('single', false), recordIds: ['entry-single'], writebackConfig: { statusField: '签字状态', signatureField: '签名图片', qrCodeField: '签字二维码', signLinkField: '在线签字' },
+    fields: [...body('single').fields, { id: 'qr', name: '签字二维码', selected: true, type: 17 }, { id: 'link', name: '在线签字', selected: true, type: 15 }] };
+  const created = await api('/api/sessions', config);
+  assert.equal(created.code, 0, created.message);
+  const result = created.data;
+  assert.deepEqual(result.entryWriteback, { success: true, totalRecords: 1, writtenRecords: 1, failedRecords: 0, message: '签字入口已写入 1 行，可在表格中扫码或点击在线签字。' });
+  const row = writtenRecords.get('entry-single');
+  assert.deepEqual(row.在线签字, { text: '在线签字', link: result.shareUrl });
+  assert.equal(row.签字二维码.length, 1, 'replace obsolete QR in dedicated output column');
+  assert.notEqual(row.签字二维码[0].file_token, 'obsolete-qr');
+  assert.deepEqual(row.签名图片, [{ file_token: 'signature-kept' }]);
+  assert.equal(row.签字状态, '未签');
+  assert.deepEqual(writtenRecords.get('entry-not-chosen'), { 姓名: '其他人' });
+  assert.equal(entryUploads.length, uploadBefore + 1);
+  assert.equal(entryUploads.at(-1).parent, config.appToken);
+  const qr = await require('../dist/packages/server/src/services/qrcode').generateQRCode(result.shareUrl);
+  assert.deepEqual(entryUploads.at(-1).buffer, Buffer.from(qr.split(',')[1], 'base64'), 'table QR must encode the exact public signing URL');
+  assert.ok(!result.shareUrl.includes(result.managementToken));
+  const info = (await api('/api/sessions/' + result.sessionId)).data;
+  assert.deepEqual(info.fields.map(f => f.name), ['姓名']);
+  const signed = await api('/api/sign/' + result.sessionId + '/sign', { ...sign(), recordId: 'entry-single' });
+  assert.equal(signed.data.writebackSuccess, true);
+  assert.deepEqual(writtenRecords.get('entry-single').在线签字, row.在线签字);
+  assert.deepEqual(writtenRecords.get('entry-single').签字二维码, row.签字二维码);
+});
+
+test('multi and sequential entries write only checked rows and preserve identity isolation and sequence', async () => {
+  for (const mode of ['multi', 'sequential']) {
+    const ids = ['entry-z-' + mode, 'entry-l-' + mode, 'entry-w-' + mode];
+    ['张客户', '李客户', '王客户'].forEach((name, i) => writtenRecords.set(ids[i], { 姓名: name, 手机号码: '1390000000' + (i + 1), 签字状态: '未签', 签名图片: [] }));
+    const config = { ...rowsConfig(ids), identityMode: 'hybrid', signMode: mode,
+      writebackConfig: { statusField: '签字状态', signatureField: '签名图片', qrCodeField: '签字二维码', signLinkField: '在线签字' } };
+    const participants = (await api('/api/sessions/participants', config)).data;
+    const uploadBefore = entryUploads.length;
+    const created = await api('/api/sessions', { ...config, rowSignerIds: participants.filter(s => s.name !== '王客户').map(s => s.id) });
+    assert.equal(created.code, 0, created.message);
+    const sid = created.data.sessionId;
+    assert.equal(created.data.entryWriteback.writtenRecords, 2);
+    assert.deepEqual(writtenRecords.get(ids[0]).签字二维码, writtenRecords.get(ids[1]).签字二维码);
+    assert.equal(writtenRecords.get(ids[0]).在线签字.link, created.data.shareUrl);
+    assert.equal(writtenRecords.get(ids[1]).在线签字.link, created.data.shareUrl);
+    assert.ok(!writtenRecords.get(ids[2]).签字二维码 && !writtenRecords.get(ids[2]).在线签字);
+    assert.equal(entryUploads.length, uploadBefore + 1, 'one QR image per batch');
+    const secondAuth = await api('/api/sessions/' + sid + '/verify-identity', { name: '李客户', phone: '13900000002' });
+    const second = (await api('/api/sessions/' + sid + '/me', undefined, secondAuth.data.authToken)).data.records;
+    assert.deepEqual(second.map(r => r.recordId), [ids[1]]);
+    assert.equal(second[0].canSign, mode === 'multi');
+    if (mode === 'sequential') {
+      assert.notEqual((await api('/api/sign/' + sid + '/sign', { ...sign(second[0].signerId), recordId: ids[1] }, secondAuth.data.authToken)).code, 0);
+      const firstAuth = await api('/api/sessions/' + sid + '/verify-identity', { name: '张客户', phone: '13900000001' });
+      const first = (await api('/api/sessions/' + sid + '/me', undefined, firstAuth.data.authToken)).data.records[0];
+      assert.equal((await api('/api/sign/' + sid + '/sign', { ...sign(first.signerId), recordId: ids[0] }, firstAuth.data.authToken)).data.writebackSuccess, true);
+      assert.equal((await api('/api/sessions/' + sid + '/me', undefined, secondAuth.data.authToken)).data.records[0].canSign, true);
+    }
+    assert.equal((await api('/api/sign/' + sid + '/sign', { ...sign(second[0].signerId), recordId: ids[1] }, secondAuth.data.authToken)).data.writebackSuccess, true);
+  }
+});
+
+test('QR-only and text-link-only configurations work independently without unnecessary uploads', async () => {
+  for (const variant of ['qr', 'text']) {
+    const uploadBefore = entryUploads.length;
+    const id = 'entry-' + variant;
+    writtenRecords.set(id, { 姓名: '测试' });
+    const config = { ...manual('single', false), recordIds: [id], writebackConfig: { statusField: '签字状态', signatureField: '签名图片',
+      ...(variant === 'qr' ? { qrCodeField: '签字二维码' } : { signLinkField: '签字链接文本' }) } };
+    const created = await api('/api/sessions', config);
+    assert.equal(created.code, 0);
+    assert.equal(created.data.entryWriteback.success, true);
+    if (variant === 'qr') {
+      assert.ok(writtenRecords.get(id).签字二维码[0].file_token);
+      assert.ok(!writtenRecords.get(id).签字链接文本);
+      assert.equal(entryUploads.length, uploadBefore + 1);
+    } else {
+      assert.equal(writtenRecords.get(id).签字链接文本, created.data.shareUrl);
+      assert.ok(!writtenRecords.get(id).签字二维码);
+      assert.equal(entryUploads.length, uploadBefore);
+    }
+  }
+});
+
+test('invalid or overlapping entry columns fail before persisting or modifying any records', async () => {
+  writtenRecords.set('entry-invalid', { 姓名: '客户', 手机号码: '13900000001' });
+  const config = { ...rowsConfig(['entry-invalid']), writebackConfig: { statusField: '签字状态', signatureField: '签名图片' } };
+  for (const mapping of [
+    { qrCodeField: '签名图片' }, { qrCodeField: '不存在' }, { qrCodeField: '在线签字' },
+    { signLinkField: '签字状态' }, { signLinkField: '姓名' }, { signLinkField: '手机号码' },
+    { signLinkField: '不存在' }, { signLinkField: '签字二维码' }, { qrCodeField: '签字二维码', signLinkField: '签字二维码' },
+    { qrCodeField: 17 }, { signLinkField: {} },
+  ]) {
+    const count = db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n;
+    const uploadCount = entryUploads.length;
+    const updateCount = entryUpdates.length;
+    const result = await api('/api/sessions', { ...config, writebackConfig: { ...config.writebackConfig, ...mapping } });
+    assert.notEqual(result.code, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n, count);
+    assert.equal(entryUploads.length, uploadCount);
+    assert.equal(entryUpdates.length, updateCount);
+  }
+});
+
+test('partial entry failures retain a working session and manager retries only failed rows using the same QR', async () => {
+  const ids = ['entry-retry-ok', 'entry-retry-fail'];
+  ids.forEach((id, i) => writtenRecords.set(id, { 姓名: '客户' + i, 手机号码: '1390000000' + (i + 1) }));
+  const config = { ...rowsConfig(ids), identityMode: 'hybrid', writebackConfig: { statusField: '签字状态', signatureField: '签名图片', qrCodeField: '签字二维码', signLinkField: '在线签字' } };
+  failedEntryRecords.add(ids[1]);
+  try {
+    const created = await api('/api/sessions', config);
+    assert.equal(created.code, 0);
+    const { sessionId: sid, managementToken, shareUrl, entryWriteback } = created.data;
+    assert.equal(entryWriteback.success, false);
+    assert.equal(entryWriteback.writtenRecords, 1);
+    assert.equal(entryWriteback.failedRecords, 1);
+    assert.equal((await api('/api/sessions/' + sid)).code, 0, 'session survives failure');
+    const retryPath = '/api/sessions/' + sid + '/sign-entries/retry';
+    const beforeUpdates = entryUpdates.length;
+    const beforeUploads = entryUploads.length;
+    const beforeSessions = db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n;
+    assert.notEqual((await api(retryPath, {})).code, 0);
+    const own = await api('/api/sessions/' + sid + '/verify-identity', { name: '客户0', phone: '13900000001' });
+    assert.notEqual((await api(retryPath, {}, own.data.authToken)).code, 0);
+    const another = await api('/api/sessions', { ...manual('single', false), recordIds: [ids[0]] });
+    assert.notEqual((await api(retryPath, {}, another.data.managementToken)).code, 0);
+    assert.equal(entryUpdates.length, beforeUpdates);
+    failedEntryRecords.clear();
+    const retried = await api(retryPath, {}, managementToken);
+    assert.equal(retried.data.success, true);
+    assert.equal(retried.data.writtenRecords, 2);
+    assert.deepEqual(entryUpdates.slice(beforeUpdates).map(r => r.recordId), [ids[1]]);
+    assert.equal(entryUploads.length, beforeUploads);
+    assert.deepEqual(writtenRecords.get(ids[0]).签字二维码, writtenRecords.get(ids[1]).签字二维码);
+    assert.equal(writtenRecords.get(ids[1]).在线签字.link, shareUrl);
+    const noopUpdates = entryUpdates.length;
+    assert.equal((await api(retryPath, {}, managementToken)).data.success, true);
+    assert.equal(entryUpdates.length, noopUpdates, 'repeat retry does not rewrite completed rows');
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n, beforeSessions + 1, 'only unrelated explicit creation adds session');
+    db.prepare('UPDATE sessions SET expires_at=? WHERE id=?').run(new Date(Date.now() - 1000).toISOString(), sid);
+    assert.notEqual((await api(retryPath, {}, managementToken)).code, 0);
+  } finally { failedEntryRecords.clear(); }
+});
+
+test('entry output columns can appear on later pages in a large production table', async () => {
+  writtenRecords.set('entry-field-page', { 姓名: '客户' });
+  paginatedFields = true;
+  try {
+    const created = await api('/api/sessions', { ...manual('single', false), recordIds: ['entry-field-page'],
+      writebackConfig: { statusField: '签字状态', signatureField: '签名图片', qrCodeField: '签字二维码', signLinkField: '在线签字' } });
+    assert.equal(created.code, 0, created.message);
+    assert.equal(created.data.entryWriteback.success, true);
+    assert.equal(writtenRecords.get('entry-field-page').在线签字.link, created.data.shareUrl);
+  } finally { paginatedFields = false; }
+});
+
+test('failed QR upload remains retryable with no duplicate sessions or temporary files', async () => {
+  writtenRecords.set('entry-upload-fail', { 姓名: '客户' });
+  failEntryUpload = true;
+  try {
+    const created = await api('/api/sessions', { ...manual('single', false), recordIds: ['entry-upload-fail'],
+      writebackConfig: { statusField: '签字状态', signatureField: '签名图片', qrCodeField: '签字二维码', signLinkField: '在线签字' } });
+    assert.equal(created.code, 0);
+    assert.equal(created.data.entryWriteback.success, false);
+    assert.equal(created.data.entryWriteback.writtenRecords, 0);
+    assert.ok(!writtenRecords.get('entry-upload-fail').在线签字);
+    const count = db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n;
+    failEntryUpload = false;
+    const retried = await api('/api/sessions/' + created.data.sessionId + '/sign-entries/retry', {}, created.data.managementToken);
+    assert.equal(retried.data.success, true);
+    assert.equal(writtenRecords.get('entry-upload-fail').在线签字.link, created.data.shareUrl);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n, count);
+  } finally { failEntryUpload = false; }
+});
+
+
+test('automatic entry columns are created once and reused in single, multi and sequential modes', async () => {
+  const start = createdEntryFields.length;
+  hiddenEntryFields.add('签字二维码'); hiddenEntryFields.add('在线签字');
+  try {
+    for (const mode of ['single','multi','sequential']) {
+      const ids = mode === 'single' ? ['auto-single'] : ['auto-' + mode + '-1','auto-' + mode + '-2'];
+      ids.forEach((id,i) => writtenRecords.set(id, { 姓名: '自动测试' + i, 手机号码: '1390000000' + (i+1) }));
+      const config = mode === 'single' ? manual('single',false) : rowsConfig(ids,mode);
+      const result = await api('/api/sessions', { ...config, signMode: mode, recordIds: ids,
+        writebackConfig: { statusField:'签字状态',signatureField:'签名图片',autoCreateEntryFields:true } });
+      assert.equal(result.code,0,result.message);
+      assert.equal(result.data.entryWriteback.success,true);
+      for (const id of ids) {
+        assert.ok(writtenRecords.get(id).签字二维码[0].file_token);
+        assert.equal(writtenRecords.get(id).在线签字.link,result.data.shareUrl);
+      }
+    }
+    assert.deepEqual(createdEntryFields.slice(start),[{field_name:'签字二维码',type:17},{field_name:'在线签字',type:15}]);
+  } finally { hiddenEntryFields.clear(); }
+});
+
+test('concurrent creators and external duplicate-field races reuse the same entry columns', async () => {
+  const {validateEntryConfig}=require('../dist/packages/server/src/services/sign-entries');
+  const config={...manual('single',false),writebackConfig:{statusField:'签字状态',signatureField:'签名图片',autoCreateEntryFields:true}};
+  const start=createdEntryFields.length;
+  hiddenEntryFields.add('签字二维码'); hiddenEntryFields.add('在线签字'); fieldCreationRace=true;
+  try {
+    const results=await Promise.all([validateEntryConfig(config,'token'),validateEntryConfig(config,'token')]);
+    assert.ok(results.every(r=>r.qrCodeField==='签字二维码'&&r.linkType===15));
+    assert.equal(createdEntryFields.length-start,2);
+  } finally {hiddenEntryFields.clear();fieldCreationRace=false;}
+});
+
+test('automatic columns reject existing type conflicts before adding columns or sessions', async () => {
+  const link=extraFields.find(f=>f.field_name==='在线签字');
+  const oldType=link.type;link.type=17;hiddenEntryFields.add('签字二维码');
+  const count=db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n,created=createdEntryFields.length;
+  try {
+    const result=await api('/api/sessions',{...manual('single',false),writebackConfig:{statusField:'签字状态',signatureField:'签名图片',autoCreateEntryFields:true}});
+    assert.notEqual(result.code,0);assert.match(result.message,/在线签字列必须/);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n,count);
+    assert.equal(createdEntryFields.length,created);
+  } finally {link.type=oldType;hiddenEntryFields.clear();}
+});
+
+test('failed automatic creation reports permission requirements and retries reuse a partially added column', async () => {
+  const config={...manual('single',false),writebackConfig:{statusField:'签字状态',signatureField:'签名图片',autoCreateEntryFields:true}};
+  hiddenEntryFields.add('在线签字'); failFieldCreation=true;
+  const count=db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n,created=createdEntryFields.length;
+  try {
+    const failed=await api('/api/sessions',config);
+    assert.notEqual(failed.code,0);assert.match(failed.message,/新增字段权限/);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n,count);
+    failFieldCreation=false;
+    const result=await api('/api/sessions',config);
+    assert.equal(result.code,0,result.message);
+    assert.deepEqual(createdEntryFields.slice(created),[{field_name:'在线签字',type:15}]);
+  } finally {hiddenEntryFields.clear();failFieldCreation=false;}
+});
+
+test('automatic mode preserves protected identity columns and validates its flag', async () => {
+  const created=createdEntryFields.length;
+  for(const autoCreateEntryFields of [true,'true']) {
+    const result=await api('/api/sessions',{...manual('single',false),writebackConfig:{statusField:'签字二维码',signatureField:'签名图片',autoCreateEntryFields}});
+    assert.notEqual(result.code,0);
+  }
+  assert.equal(createdEntryFields.length,created);
+});
+
+function enableTestSms() {
+  Object.assign(process.env, {SMS_VERIFICATION_ENABLED:'true',ALIYUN_SMS_ACCESS_KEY_ID:'test-id',ALIYUN_SMS_ACCESS_KEY_SECRET:'test-secret',
+    ALIYUN_SMS_SIGN_NAME:'测试签字',ALIYUN_SMS_TEMPLATE_CODE:'SMS_TEST',SMS_CODE_SECRET:'test-pepper-for-isolated-tests-32-characters',
+    SMS_DAILY_LIMIT:'100',SMS_PHONE_DAILY_LIMIT:'10',SMS_IP_DAILY_LIMIT:'50'});
+  db.prepare("DELETE FROM auth_limits WHERE scope LIKE 'sms:%'").run(); db.prepare('DELETE FROM sms_challenges').run();
+  smsMessages.length=0; smsProviderFailure=false;
+}
+async function smsSession(mode='multi', legacy=false) {
+  const config={...manual(mode),identityMode:legacy?'legacy':'hybrid',recordIds:['sms-'+mode]};
+  const result=await api('/api/sessions',config);assert.equal(result.code,0,result.message);
+  return {id:result.data.sessionId,config,signers:JSON.parse(db.prepare('SELECT signers FROM sessions WHERE id=?').get(result.data.sessionId).signers)};
+}
+const smsPath=(id,suffix)=>'/api/sessions/'+id+'/'+suffix;
+const identity={name:'张客户',phone:'13900000001'};
+const resetCooldown=()=>db.prepare("DELETE FROM auth_limits WHERE scope LIKE 'sms:cooldown:%'").run();
+
+test('SMS: Alibaba RPC request matches a fixed signature and safely encodes template variables',()=>{
+  enableTestSms();
+  try {
+    const {buildSmsRequest}=require('../dist/packages/server/src/services/sms');
+    const encoded=buildSmsRequest('13900000001','012345','fixed-nonce',new Date('2026-12-14T01:02:03.000Z'));
+    const params=new URLSearchParams(encoded);
+    assert.equal(params.get('Signature'),'4FJUwBmzB4eAarbTvSgLaNrwud8=');
+    assert.equal(params.get('Timestamp'),'2026-12-14T01:02:03Z');
+    assert.equal(params.get('SignName'),'测试签字');
+    assert.deepEqual(JSON.parse(params.get('TemplateParam')),{code:'012345'});
+    assert.equal(params.has('AccessKeySecret'),false);
+  } finally {process.env.SMS_VERIFICATION_ENABLED='false';}
+});
+
+test('SMS: server-verified Feishu identity still opens only own rows without sending SMS',async()=>{
+  enableTestSms();process.env.FEISHU_OAUTH_ENABLED='true';
+  try {
+    const {id,signers}=await smsSession();
+    const origin=`http://127.0.0.1:${server.address().port}`;
+    const start=await realFetch(origin+`/api/auth/feishu/start/${id}`,{redirect:'manual'});
+    const state=new URL(start.headers.get('location')).searchParams.get('state');
+    const cookie=start.headers.get('set-cookie').split(';')[0];
+    loginMobile='+8613900000002';
+    const complete=await realFetch(origin+`/api/auth/feishu/callback?state=${state}&code=provider-test-code`,{redirect:'manual',headers:{cookie}});
+    const ticket=complete.headers.get('location').split('loginCode=')[1];
+    assert.ok(ticket);
+    const exchange=await realFetch(origin+'/api/auth/feishu/exchange',{method:'POST',headers:{'Content-Type':'application/json',cookie},body:JSON.stringify({sessionId:id,code:ticket})}).then(r=>r.json());
+    assert.equal(exchange.code,0,exchange.message);
+    const token=exchange.data.authToken;
+    assert.equal(db.prepare('SELECT auth_method FROM identity_auth WHERE token_hash=?').get(createHash('sha256').update(token).digest('hex')).auth_method,'feishu');
+    const me=await api(smsPath(id,'me'),undefined,token);
+    assert.equal(me.code,0,me.message);assert.equal(me.data.name,'李客户');
+    assert.ok(me.data.records.every(row=>row.signerId===signers.find(s=>s.name==='李客户').id));
+    assert.notEqual((await api(smsPath(id,'records/sms-multi')+'?signerId='+signers.find(s=>s.name==='张客户').id,undefined,token)).code,0);
+    assert.equal(smsMessages.length,0);
+  } finally {process.env.FEISHU_OAUTH_ENABLED='false';process.env.SMS_VERIFICATION_ENABLED='false';}
+});
+
+test('SMS: account credentials fail closed and no network request happens before a valid match',async()=>{
+  enableTestSms();
+  try{
+    const {id}=await smsSession();
+    assert.equal((await api('/api/sessions/'+id)).data.smsRequired,true);
+    const key=process.env.ALIYUN_SMS_ACCESS_KEY_SECRET;delete process.env.ALIYUN_SMS_ACCESS_KEY_SECRET;
+    assert.match((await api(smsPath(id,'send-code'),identity)).message,/未配置/);
+    process.env.ALIYUN_SMS_ACCESS_KEY_SECRET=key;
+    for(const data of [{...identity,name:'其他人'},{...identity,phone:'13900000009'},{...identity,phone:13900000001}])assert.notEqual((await api(smsPath(id,'send-code'),data)).code,0);
+    assert.equal(smsMessages.length,0);
+    assert.notEqual((await api(smsPath(id,'verify-identity'),identity)).code,0);
+    assert.notEqual((await api(smsPath(id,'verify-phone'),{...identity,signerId:'anything'})).code,0);
+    assert.notEqual((await api('/api/sessions',{...manual('single',false),identityMode:'hybrid'})).code,0);
+  }finally{process.env.SMS_VERIFICATION_ENABLED='false';}
+});
+
+test('SMS: code is hashed, single-use, required at API level and reveals only own rows',async()=>{
+  enableTestSms();
+  try{
+    const {id,signers,config}=await smsSession();
+    const sent=await api(smsPath(id,'send-code'),{...identity,phone:'+86 139-0000-0001'});
+    assert.equal(sent.code,0,sent.message);assert.equal(sent.data.retryAfter,60);assert.equal(sent.data.expiresIn,300);
+    assert.equal('code' in sent.data,false);assert.equal(smsMessages.length,1);assert.equal(smsMessages[0].phone,identity.phone);
+    const code=smsMessages[0].code;assert.match(code,/^\d{6}$/);
+    const stored=db.prepare('SELECT * FROM sms_challenges').get();
+    assert.equal(stored.code_hash.length,64);assert.notEqual(stored.code_hash,createHash('sha256').update(code).digest('hex'));
+    assert.equal(Object.values(stored).includes(code),false);
+    const bad=code==='000000'?'000001':'000000';
+    assert.notEqual((await api(smsPath(id,'verify-identity'),{...identity,code:bad})).code,0);
+    assert.notEqual((await api(smsPath(id,'records/'+config.recordIds[0])+'?signerId='+signers[0].id)).code,0);
+    const verified=await api(smsPath(id,'verify-identity'),{...identity,code});assert.equal(verified.code,0,verified.message);
+    const token=verified.data.authToken;
+    assert.equal(db.prepare('SELECT auth_method FROM identity_auth WHERE token_hash=?').get(createHash('sha256').update(token).digest('hex')).auth_method,'sms');
+    assert.notEqual((await api(smsPath(id,'verify-identity'),{...identity,code})).code,0);
+    const info=await api('/api/sessions/'+id,undefined,token);assert.deepEqual(info.data.signers.map(s=>s.name),[identity.name]);
+    const me=await api(smsPath(id,'me'),undefined,token);assert.equal(me.code,0);assert.equal(me.data.phone,'139****0001');
+    const ownSigner=signers.find(s=>s.name===identity.name),otherSigner=signers.find(s=>s.name!==identity.name);
+    assert.notEqual((await api(smsPath(id,'records/'+config.recordIds[0])+'?signerId='+otherSigner.id,undefined,token)).code,0);
+    assert.equal((await api('/api/sign/'+id+'/sign',{...sign(ownSigner.id),recordId:config.recordIds[0]},token)).code,0);
+  }finally{process.env.SMS_VERIFICATION_ENABLED='false';}
+});
+
+test('SMS: code bound to session and identity; fifth incorrect attempt locks it; expiry and resend invalidate old code',async()=>{
+  enableTestSms();
+  try{
+    const a=await smsSession(),b=await smsSession();
+    await api(smsPath(a.id,'send-code'),identity);const first=smsMessages.at(-1).code;
+    assert.notEqual((await api(smsPath(b.id,'verify-identity'),{...identity,code:first})).code,0);
+    assert.notEqual((await api(smsPath(a.id,'verify-identity'),{name:'李客户',phone:'13900000002',code:first})).code,0);
+    const wrong=first==='000000'?'000001':'000000';
+    for(let i=0;i<5;i++)assert.notEqual((await api(smsPath(a.id,'verify-identity'),{...identity,code:wrong})).code,0);
+    assert.notEqual((await api(smsPath(a.id,'verify-identity'),{...identity,code:first})).code,0);
+    resetCooldown();await api(smsPath(a.id,'send-code'),identity);const second=smsMessages.at(-1).code;
+    const row=db.prepare('SELECT * FROM sms_challenges').get();assert.equal(row.attempts,0);
+    if(second!==first)assert.notEqual((await api(smsPath(a.id,'verify-identity'),{...identity,code:first})).code,0);
+    db.prepare('UPDATE sms_challenges SET expires_at=?').run(Date.now()-1);
+    assert.notEqual((await api(smsPath(a.id,'verify-identity'),{...identity,code:second})).code,0);
+  }finally{process.env.SMS_VERIFICATION_ENABLED='false';}
+});
+
+test('SMS: concurrent sends reserve once; pending codes cannot verify; failure never falls back to name/phone',async()=>{
+  enableTestSms();
+  try{
+    const {id}=await smsSession();let release;smsProviderDelay=new Promise(resolve=>release=resolve);
+    const first=api(smsPath(id,'send-code'),identity);
+    while(!smsMessages.length)await new Promise(resolve=>setTimeout(resolve,5));
+    assert.notEqual((await api(smsPath(id,'verify-identity'),{...identity,code:smsMessages[0].code})).code,0);
+    const repeat=await api(smsPath(id,'send-code'),identity);assert.notEqual(repeat.code,0);assert.equal(smsMessages.length,1);
+    release();assert.equal((await first).code,0);smsProviderDelay=undefined;
+    resetCooldown();smsProviderFailure=true;
+    assert.notEqual((await api(smsPath(id,'send-code'),identity)).code,0);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM sms_challenges').get().n,0);
+    assert.notEqual((await api(smsPath(id,'verify-identity'),{...identity,code:smsMessages.at(-1).code})).code,0);
+  }finally{smsProviderDelay=undefined;process.env.SMS_VERIFICATION_ENABLED='false';}
+});
+
+test('SMS: phone cooldown and global/phone/IP daily quotas persist across sessions',async()=>{
+  enableTestSms();
+  try{
+    const a=await smsSession(),b=await smsSession();
+    assert.equal((await api(smsPath(a.id,'send-code'),identity)).code,0);
+    assert.notEqual((await api(smsPath(b.id,'send-code'),identity)).code,0);
+    assert.equal(smsMessages.length,1);
+    for(const key of ['SMS_DAILY_LIMIT','SMS_PHONE_DAILY_LIMIT','SMS_IP_DAILY_LIMIT']) {
+      enableTestSms();process.env[key]='1';
+      assert.equal((await api(smsPath(a.id,'send-code'),identity)).code,0);
+      resetCooldown();assert.notEqual((await api(smsPath(b.id,'send-code'),identity)).code,0);assert.equal(smsMessages.length,1);
+    }
+  }finally{process.env.SMS_VERIFICATION_ENABLED='false';}
+});
+
+test('SMS: old phone-only tokens are revoked, legacy verification requires SMS, plain sessions fail closed',async()=>{
+  enableTestSms();
+  try{
+    const {id,signers}=await smsSession('single',true);
+    const old=authorizeSigner;
+    process.env.SMS_VERIFICATION_ENABLED='false';
+    const row=db.prepare('SELECT * FROM sessions WHERE id=?').get(id);
+    const oldToken=old(row,signers[0],identity.phone,'test');
+    const plain=await api('/api/sessions',manual('single',false));
+    const hybrid=await smsSession();
+    const oldHybrid=(await api(smsPath(hybrid.id,'verify-identity'),identity)).data.authToken;
+    process.env.SMS_VERIFICATION_ENABLED='true';
+    assert.notEqual((await api(smsPath(id,'my-records')+'?signerId='+signers[0].id,undefined,oldToken)).code,0);
+    assert.notEqual((await api(smsPath(hybrid.id,'me'),undefined,oldHybrid)).code,0);
+    assert.notEqual((await api('/api/sessions/'+plain.data.sessionId)).code,0);
+    assert.notEqual((await api(smsPath(plain.data.sessionId,'verify-phone'),{})).code,0);
+    assert.notEqual((await api(smsPath(id,'verify-phone'),{signerId:signers[0].id,phone:identity.phone})).code,0);
+    const sent=await api(smsPath(id,'send-code'),{signerId:signers[0].id,phone:identity.phone});assert.equal(sent.code,0);
+    const verified=await api(smsPath(id,'verify-phone'),{signerId:signers[0].id,phone:identity.phone,code:smsMessages.at(-1).code});assert.equal(verified.code,0,verified.message);
+    assert.equal((await api(smsPath(id,'my-records')+'?signerId='+signers[0].id,undefined,verified.data.authToken)).code,0);
+  }finally{process.env.SMS_VERIFICATION_ENABLED='false';}
+});
+
+test('SMS: shared sequential entrance still enforces previous signer after SMS verification',async()=>{
+  enableTestSms();
+  try{
+    const {id,signers,config}=await smsSession('sequential');
+    const tokens=new Map();
+    for(const signer of signers){
+      const data={name:signer.name,phone:signer.phone};
+      assert.equal((await api(smsPath(id,'send-code'),data)).code,0);
+      const result=await api(smsPath(id,'verify-identity'),{...data,code:smsMessages.at(-1).code});assert.equal(result.code,0,result.message);
+      tokens.set(signer.id,result.data.authToken);
+    }
+    const submit=i=>api('/api/sign/'+id+'/sign',{...sign(signers[i].id),recordId:config.recordIds[0]},tokens.get(signers[i].id));
+    assert.notEqual((await submit(1)).code,0);
+    assert.equal((await submit(0)).code,0);
+    assert.equal((await submit(1)).code,0);
+  }finally{process.env.SMS_VERIFICATION_ENABLED='false';}
 });
 
 after(async () => { global.fetch = realFetch; await new Promise(resolve => server.close(resolve)); db.close(); });

@@ -40,31 +40,46 @@
           <h2 class="verify-title">查看本人的签字记录</h2>
           <p v-if="loginHint" class="verify-desc" role="status">{{ loginHint }}</p>
           <template v-if="sessionInfo.feishuLoginEnabled">
-            <button class="verify-btn" style="width:100%" :disabled="verifying" @click="startFeishuLogin">使用飞书账号识别本人</button>
+            <button class="verify-btn" style="width:100%" :disabled="verifying || sendingSms" @click="startFeishuLogin">使用飞书账号识别本人</button>
             <p class="verify-desc">企业内部人员可使用飞书账号匹配预留手机号。</p>
           </template>
           <label class="verify-desc" for="identity-name">本人姓名</label>
-          <input id="identity-name" v-model="nameInput" class="text-input" maxlength="100" aria-label="本人姓名" placeholder="请输入表格预留的本人姓名" autocomplete="name" :disabled="verifying" />
+          <input id="identity-name" v-model="nameInput" class="text-input" maxlength="100" aria-label="本人姓名" placeholder="请输入表格预留的本人姓名" autocomplete="name" :disabled="verifying || sendingSms" />
           <label class="verify-desc" for="identity-phone">完整手机号</label>
-          <input id="identity-phone" v-model="phoneInput" class="text-input" type="tel" maxlength="24" aria-label="完整手机号" placeholder="请输入表格预留的完整11位手机号" autocomplete="tel" :disabled="verifying" @keyup.enter="handleIdentityVerify" />
-          <p class="verify-desc">外部人员填写姓名和手机号即可核对，不发送短信，不收取短信费。核对后仅显示匹配到的本人记录。</p>
+          <input id="identity-phone" v-model="phoneInput" class="text-input" type="tel" maxlength="24" aria-label="完整手机号" placeholder="请输入表格预留的完整11位手机号" autocomplete="tel" :disabled="verifying || sendingSms" @keyup.enter="handleIdentityVerify" />
+          <div v-if="sessionInfo.smsRequired" class="sms-controls">
+            <label class="verify-desc" for="identity-code">短信验证码</label>
+            <div class="sms-row">
+              <input id="identity-code" v-model="smsCode" class="text-input" inputmode="numeric" maxlength="6" autocomplete="one-time-code" aria-label="短信验证码" placeholder="请输入6位验证码" :disabled="verifying || sendingSms" @keyup.enter="handleIdentityVerify" />
+              <button class="retry-btn sms-send" :disabled="!canSendSms" @click="handleSendSms">{{ sendingSms ? '发送中…' : smsCountdown > 0 ? smsCountdown + '秒后重试' : '获取验证码' }}</button>
+            </div>
+            <p class="verify-desc">验证码5分钟内有效。验证后仅显示本人的签字记录。</p>
+          </div>
+          <p v-else class="verify-desc">外部人员填写姓名和手机号即可核对，不发送短信，不收取短信费。核对后仅显示匹配到的本人记录。</p>
           <p v-if="sessionInfo.signMode === 'sequential'" class="verify-desc">按表格从上到下依次签字。未轮到您时可查看本人内容，轮到后自动开放签名。</p>
-          <button class="verify-btn" style="margin-top:16px;width:100%" :disabled="!isIdentityInputValid || verifying" @click="handleIdentityVerify">{{ verifying ? '核对中…' : '核对并查看本人记录' }}</button>
+          <button class="verify-btn" style="margin-top:16px;width:100%" :disabled="!isIdentityInputValid || !isSmsInputValid || verifying || sendingSms" @click="handleIdentityVerify">{{ verifying ? '核对中…' : '核对并查看本人记录' }}</button>
         </div>
         <div v-else class="card verify-card">
           <h2 class="verify-title">核对签字人手机号</h2>
           <p class="verify-desc">请选择本人姓名，输入制表人预留的完整11位手机号，核对一致后继续签字。</p>
           <p v-if="sessionInfo?.signMode === 'sequential'" class="verify-desc">按本确认单的名单顺序依次签字，前一位签完才能继续。</p>
-          <select v-model="selectedSignerId" class="text-input" aria-label="选择签字人" :disabled="verifying" @change="resetVerification">
+          <select v-model="selectedSignerId" class="text-input" aria-label="选择签字人" :disabled="verifying || sendingSms" @change="resetVerification">
             <option value="">请选择签字人</option>
             <option v-for="s in sessionInfo?.signers || []" :key="s.id" :value="s.id" :disabled="s.canSign === false && !s.isSigned">{{ s.name }} · {{ s.maskedPhone }}{{ s.isSigned ? ' · 已签' : s.waitingFor ? ` · 等待${s.waitingFor}` : '' }}</option>
           </select>
           <button class="retry-btn" @click="refreshProgress">刷新签字进度</button>
           <div class="input-group" style="margin-top:16px">
-            <input v-model="phoneInput" class="text-input" type="tel" inputmode="numeric" maxlength="11" aria-label="完整手机号" placeholder="请输入完整的11位手机号" autocomplete="tel-national" @keyup.enter="handleVerify" />
+            <input v-model="phoneInput" class="text-input" type="tel" inputmode="numeric" maxlength="11" aria-label="完整手机号" placeholder="请输入完整的11位手机号" autocomplete="tel-national" :disabled="verifying || sendingSms" @keyup.enter="handleVerify" />
           </div>
-          <p class="verify-desc">仅核对号码是否一致，不发送短信。</p>
-          <button class="verify-btn" style="margin-top:16px;width:100%" :disabled="!isPhoneInputValid || verifying" @click="handleVerify">{{ verifying ? '核对中…' : '核对并继续' }}</button>
+          <div v-if="sessionInfo?.smsRequired" class="sms-controls">
+            <label class="verify-desc" for="legacy-code">短信验证码</label>
+            <div class="sms-row">
+              <input id="legacy-code" v-model="smsCode" class="text-input" inputmode="numeric" maxlength="6" autocomplete="one-time-code" aria-label="短信验证码" placeholder="请输入6位验证码" :disabled="verifying || sendingSms" @keyup.enter="handleVerify" />
+              <button class="retry-btn sms-send" :disabled="!canSendSms" @click="handleSendSms">{{ sendingSms ? '发送中…' : smsCountdown > 0 ? smsCountdown + '秒后重试' : '获取验证码' }}</button>
+            </div>
+          </div>
+          <p v-else class="verify-desc">仅核对号码是否一致，不发送短信。</p>
+          <button class="verify-btn" style="margin-top:16px;width:100%" :disabled="!isPhoneInputValid || !isSmsInputValid || verifying || sendingSms" @click="handleVerify">{{ verifying ? '核对中…' : '核对并继续' }}</button>
         </div>
       </main>
     </div>
@@ -328,9 +343,9 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import SignaturePad from './components/SignaturePad.vue'
-import { verifyPhone, verifyIdentity, getMe, feishuLoginUrl, exchangeFeishuLogin, getSessionData, getSessionInfo, submitSignature, setAuthToken, getMyRecords } from './api'
+import { sendSmsCode, verifyPhone, verifyIdentity, getMe, feishuLoginUrl, exchangeFeishuLogin, getSessionData, getSessionInfo, submitSignature, setAuthToken, getMyRecords } from './api'
 import type { SessionDetail, SessionInfo, VerifiedSigner } from '@shared/types'
 
 // ========== 类型定义 ==========
@@ -416,7 +431,34 @@ function showToast(msg: string): void {
 const phoneInput = ref('')
 const nameInput = ref('')
 const loginHint = ref('')
+const smsCode = ref('')
+const sendingSms = ref(false)
+const smsCountdown = ref(0)
+let smsDeadline = 0
+let smsTimer: ReturnType<typeof setInterval> | undefined
+const isSmsInputValid = computed(() => !sessionInfo.value?.smsRequired || /^\d{6}$/.test(smsCode.value))
+const canSendSms = computed(() => !sendingSms.value && !verifying.value && smsCountdown.value === 0 &&
+  (sessionInfo.value?.identityMode === 'hybrid' ? isIdentityInputValid.value : isPhoneInputValid.value))
+async function handleSendSms(): Promise<void> {
+  if (!canSendSms.value) return
+  sendingSms.value = true
+  try {
+    const result = await sendSmsCode(sessionId.value, { phone: normalizedPhone.value,
+      ...(sessionInfo.value?.identityMode === 'hybrid' ? {name:nameInput.value.trim()} : {signerId:selectedSignerId.value}) })
+    smsCode.value = ''
+    smsDeadline = Date.now() + result.retryAfter * 1000
+    smsCountdown.value = result.retryAfter
+    if (smsTimer) clearInterval(smsTimer)
+    smsTimer = setInterval(() => {
+      smsCountdown.value = Math.max(0, Math.ceil((smsDeadline - Date.now()) / 1000))
+      if (!smsCountdown.value && smsTimer) { clearInterval(smsTimer); smsTimer = undefined }
+    }, 250)
+    showToast('验证码已发送，请查看手机短信')
+  } catch(e) { showToast(e instanceof Error ? e.message : '短信发送失败') }
+  finally { sendingSms.value = false }
+}
 const selectedSignerId = ref('')
+watch([nameInput, phoneInput, selectedSignerId], () => { smsCode.value = '' })
 const verifying = ref(false)
 const verifiedSigner = ref<VerifiedSigner | null>(null)
 const sessionInfo = ref<SessionInfo | null>(null)
@@ -452,10 +494,10 @@ async function enterOwnRecords(): Promise<void> {
   else { currentRecordId.value = ''; pageState.value = 'records' }
 }
 async function handleIdentityVerify(): Promise<void> {
-  if (!isIdentityInputValid.value || verifying.value) return
+  if (!isIdentityInputValid.value || !isSmsInputValid.value || verifying.value || sendingSms.value) return
   verifying.value = true
   try {
-    const result = await verifyIdentity(sessionId.value, nameInput.value.trim(), normalizedPhone.value)
+    const result = await verifyIdentity(sessionId.value, nameInput.value.trim(), normalizedPhone.value, smsCode.value)
     saveAuth(result.authToken)
     nameInput.value = ''; phoneInput.value = ''
     await enterOwnRecords()
@@ -494,11 +536,11 @@ async function refreshProgress(): Promise<void> {
 }
 function maskPhone(phone: string): string { return phone.length >= 7 ? phone.slice(0,3)+'****'+phone.slice(-4) : phone }
 async function handleVerify(): Promise<void> {
-  if (!isPhoneInputValid.value || verifying.value) return
+  if (!isPhoneInputValid.value || !isSmsInputValid.value || verifying.value || sendingSms.value) return
   verifying.value = true
   try {
     const signerId = selectedSignerId.value
-    const result = await verifyPhone(sessionId.value, signerId, phoneInput.value)
+    const result = await verifyPhone(sessionId.value, signerId, phoneInput.value, smsCode.value)
     if (pageState.value === 'complete') return
     if (selectedSignerId.value !== signerId) return
     if (result.verified && result.signer) {
@@ -806,11 +848,17 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (toastTimer) clearTimeout(toastTimer)
   if (progressTimer) clearInterval(progressTimer)
+  if (smsTimer) clearInterval(smsTimer)
   document.removeEventListener('visibilitychange', updateLiveProgress)
 })
 </script>
 
 <style scoped>
+.sms-row { display:flex; align-items:center; gap:8px; }
+.sms-row .text-input { flex:1; min-width:0; }
+.sms-send { flex:none; white-space:nowrap; padding:12px; }
+.sms-send:disabled { opacity:0.5; cursor:default; }
+
 .signer-status-item{flex-wrap:wrap}
 .completed-signature{flex-basis:100%;padding-top:10px}
 .completed-signature img{display:block;width:100%;max-width:240px;height:90px;object-fit:contain;background:#f5f6f8;border-radius:6px}

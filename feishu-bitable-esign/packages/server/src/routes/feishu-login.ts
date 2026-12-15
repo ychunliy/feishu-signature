@@ -83,7 +83,7 @@ router.post('/exchange', (req, res) => {
     const saved = db.prepare('SELECT * FROM feishu_login_results WHERE code_hash=? AND session_id=? AND expires_at>?').get(hash(code), row.id, Date.now()) as { browser_hash: string; signer_ids: string } | undefined;
     if (!feishuLoginEnabled() || !browser || !saved || saved.browser_hash !== hash(browser)) throw new Error('飞书登录已失效，请重新登录或使用姓名和手机号核对');
     db.prepare('DELETE FROM feishu_login_results WHERE code_hash=?').run(hash(code));
-    const authToken = issueIdentityToken(row, JSON.parse(saved.signer_ids));
+    const authToken = issueIdentityToken(row, JSON.parse(saved.signer_ids), 'feishu');
     res.clearCookie(cookieName, { path: cookiePath });
     res.json({ code: 0, message: 'success', data: { authToken } });
   } catch (e) { res.json({ code: 1, message: e instanceof Error ? e.message : '登录失败', data: null }); }

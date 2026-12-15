@@ -127,9 +127,22 @@ export async function uploadFile(
   fieldName: string,
   filePath: string
 ): Promise<string> {
-  // ---- Step 1: 上传文件到飞书云空间 ----
   const fileBuffer = fs.readFileSync(filePath);
   const fileName = path.basename(filePath);
+  const fileToken = await uploadMedia(accessToken, appToken, fileName, fileBuffer);
+
+  // 保留之前签字人的附件；调用方按记录串行执行，避免并发覆盖。
+  const existing = (await getRecord(accessToken, appToken, tableId, recordId))[fieldName];
+  const files = Array.isArray(existing) ? existing.filter(f => f && typeof f.file_token === 'string').map(f => ({ file_token: f.file_token })) : [];
+  await updateRecord(accessToken, appToken, tableId, recordId, {
+    [fieldName]: [...files, { file_token: fileToken }],
+  });
+
+  return fileToken;
+}
+
+/** 上传内存中的图片素材，不修改表格单元格。 */
+export async function uploadMedia(accessToken: string, appToken: string, fileName: string, fileBuffer: Buffer): Promise<string> {
   const fileSize = fileBuffer.length;
 
   const formData = new FormData();
@@ -160,15 +173,8 @@ export async function uploadFile(
     throw new Error(`上传文件失败: ${uploadJson.msg}`);
   }
 
-  const fileToken = uploadJson.data.file_token;
-
-  // 保留之前签字人的附件；调用方按记录串行执行，避免并发覆盖。
-  const existing = (await getRecord(accessToken, appToken, tableId, recordId))[fieldName];
-  const files = Array.isArray(existing) ? existing.filter(f => f && typeof f.file_token === 'string').map(f => ({ file_token: f.file_token })) : [];
-  await updateRecord(accessToken, appToken, tableId, recordId, {
-    [fieldName]: [...files, { file_token: fileToken }],
-  });
-
+  const fileToken = uploadJson.data?.file_token;
+  if (!fileToken || typeof fileToken !== 'string') throw new Error('上传文件未返回有效素材标识');
   return fileToken;
 }
 
@@ -179,35 +185,66 @@ export async function uploadFile(
  * @param tableId    数据表 ID
  * @returns 字段列表 [{ field_name, field_id, type }]
  */
+/** 新建签字入口列；调用方负责复用已有列和校验字段类型。 */
+export async function createField(
+  accessToken: string,
+  appToken: string,
+  tableId: string,
+  fieldName: string,
+  type: 15 | 17
+): Promise<void> {
+  const res = await fetch(`${BITABLE_BASE_URL}/apps/${appToken}/tables/${tableId}/fields`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ field_name: fieldName, type }),
+  });
+  const json = await res.json().catch(() => ({})) as Partial<FeishuResponse>;
+  if (!res.ok || json.code !== 0) {
+    throw new Error(`无法自动创建「${fieldName}」列${typeof json.code === 'number' ? `（飞书错误码 ${json.code}）` : ''}，请检查应用的新增字段权限及表格编辑权限，或手动建列后重试`);
+  }
+}
+
 export async function getFields(
   accessToken: string,
   appToken: string,
   tableId: string
 ): Promise<Array<{ field_name: string; field_id: string; type: number }>> {
-  const url = `${BITABLE_BASE_URL}/apps/${appToken}/tables/${tableId}/fields`;
+  const result: Array<{ field_name: string; field_id: string; type: number }> = [];
+  let pageToken = '';
+  const seen = new Set<string>();
+  do {
+    const url = `${BITABLE_BASE_URL}/apps/${appToken}/tables/${tableId}/fields?page_size=100${pageToken ? '&page_token=' + encodeURIComponent(pageToken) : ''}`;
 
-  const res = await fetch(url, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-    },
-  });
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+    });
 
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`获取字段列表失败: HTTP ${res.status} ${text}`);
-  }
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`获取字段列表失败: HTTP ${res.status} ${text}`);
+    }
 
-  const json = (await res.json()) as FeishuResponse<{
-    items: Array<{ field_name: string; field_id: string; type: number }>;
-  }>;
+    const json = (await res.json()) as FeishuResponse<{
+      items: Array<{ field_name: string; field_id: string; type: number }>;
+      has_more?: boolean;
+      page_token?: string;
+    }>;
 
-  if (json.code !== 0) {
-    throw new Error(`获取字段列表失败: ${json.msg}`);
-  }
+    if (json.code !== 0) {
+      throw new Error(`获取字段列表失败: ${json.msg}`);
+    }
 
-  return json.data?.items ?? [];
+    result.push(...(json.data?.items ?? []));
+    if (!json.data?.has_more) return result;
+    const next = json.data.page_token;
+    if (!next || seen.has(next)) throw new Error('字段列表分页无效，请重新读取表格');
+    seen.add(next);
+    pageToken = next;
+  } while (true);
 }
 
 /**

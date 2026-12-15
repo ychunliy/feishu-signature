@@ -13,12 +13,22 @@ async function main() {
   const h5 = path.resolve(__dirname, '../packages/h5/dist/index.html');
   if (!fs.existsSync(h5)) throw new Error('缺少 H5 构建文件');
   console.log('公网地址、应用凭证格式和 H5 文件检查通过：' + publicUrl);
+  if (process.env.SMS_VERIFICATION_ENABLED === 'true') {
+    for (const name of ['ALIYUN_SMS_ACCESS_KEY_ID','ALIYUN_SMS_ACCESS_KEY_SECRET','ALIYUN_SMS_SIGN_NAME','ALIYUN_SMS_TEMPLATE_CODE']) {
+      if (!process.env[name]?.trim()) throw new Error('短信验证已启用，但缺少 ' + name);
+    }
+    if ((process.env.SMS_CODE_SECRET || '').length < 32) throw new Error('SMS_CODE_SECRET 至少需要32字符');
+    for (const name of ['SMS_DAILY_LIMIT','SMS_PHONE_DAILY_LIMIT','SMS_IP_DAILY_LIMIT']) {
+      if (process.env[name] && !/^[1-9]\d{0,5}$/.test(process.env[name])) throw new Error(name + ' 必须为1至999999的整数');
+    }
+    console.log('短信配置格式检查通过（未发送短信，签名与模板状态需在阿里云核对）');
+  }
   if (args.has('--local')) return;
   if (args.has('--public')) {
     const healthResponse = await fetch(publicUrl + '/health', { signal: AbortSignal.timeout(15000) });
     if (!healthResponse.ok) throw new Error('公网健康检查 HTTP ' + healthResponse.status);
     const health = await healthResponse.json();
-    if (health.status !== 'ok' || health.version !== '2026-12-12-hybrid-identity' || health.publicUrl !== publicUrl) throw new Error('公网服务版本或 BASE_URL 不匹配');
+    if (health.status !== 'ok' || health.version !== '2026-12-14-sms-verification' || health.publicUrl !== publicUrl) throw new Error('公网服务版本或 BASE_URL 不匹配');
     const page = await fetch(publicUrl + '/h5/', { signal: AbortSignal.timeout(15000) });
     if (!page.ok) throw new Error('公网 H5 页面无法访问');
     const html = await page.text();
@@ -49,7 +59,7 @@ async function main() {
   if (!items.some(f => f.field_name === '签字状态' && [1, 3, 7].includes(f.type))) throw new Error('请将「签字状态」配置为文本、单选或复选框字段');
   if (!items.some(f => f.field_name === '签名图片' && f.type === 17)) throw new Error('请将「签名图片」配置为附件字段');
   console.log('回写字段名称和类型检查通过（未执行写入）');
-  console.log('多人模式从表格的姓名、手机号列读取名单，在插件中勾选签字人；无需短信或通讯录手机号权限。');
+  console.log('多人模式从表格的姓名、手机号列读取名单，在插件中勾选签字人；短信验证码是否启用以服务器配置为准，无需通讯录手机号权限。');
   console.log('检查完成。手机扫码签名及实际回写，仍需创建新确认单进行验证。');
 }
 main().catch(error => { console.error('检查未通过：' + error.message); process.exitCode = 1; });

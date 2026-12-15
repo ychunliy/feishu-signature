@@ -15,7 +15,19 @@ function cellText(value: unknown): string {
   if (Array.isArray(value) && value.every(item => item && typeof item.text === 'string')) {
     return value.map(item => item.text).join('').trim();
   }
-  throw new Error('姓名请使用文本或单选字段，手机号请使用文本或电话号码字段，每个单元格只填写一人或一个号码');
+  throw new Error('文本或单选姓名、手机号的单元格格式无效，每个单元格只填写一人或一个号码');
+}
+
+function nameCell(value: unknown, fieldType: number, location: string): string {
+  if (fieldType !== 11) return cellText(value);
+  if (value == null || (Array.isArray(value) && value.length === 0)) return '';
+  if (!Array.isArray(value)) throw new Error(`${location}的人员数据无效，请重新选择该人员后读取`);
+  if (value.length !== 1) throw new Error(`${location}只能选择一位人员，请将多位签字人拆到不同行`);
+  const person = value[0];
+  if (!person || typeof person !== 'object' || typeof person.name !== 'string' || !person.name.trim()) {
+    throw new Error(`${location}未读取到人员姓名，请检查该人员后重新读取`);
+  }
+  return person.name.trim();
 }
 
 /** 发起人手动配置的预留名单，仅保存服务器生成的身份标识。 */
@@ -43,14 +55,15 @@ export async function resolveRowParticipants(appToken: string, tableId: string, 
   if (!pair || typeof pair.nameField !== 'string' || typeof pair.phoneField !== 'string' || pair.nameField === pair.phoneField) throw new Error('请选择独立的姓名列和手机号列');
   const token = await getTenantAccessToken();
   const fields = await getFields(token, appToken, tableId);
-  if (!fields.some(f => f.field_name === pair.nameField && [1,3].includes(f.type))) throw new Error('姓名列必须是文本或单选字段');
+  const nameField = fields.find(f => f.field_name === pair.nameField && [1,3,11].includes(f.type));
+  if (!nameField) throw new Error('姓名列必须是文本、单选或人员字段');
   if (!fields.some(f => f.field_name === pair.phoneField && [1,13].includes(f.type))) throw new Error('手机号列必须是文本或电话号码字段');
   const ids = [...new Set(recordIds)];
   const signers: Signer[] = [];
   for (let offset = 0; offset < ids.length; offset += 10) {
     const batch = await Promise.all(ids.slice(offset, offset + 10).map(async (recordId, index) => {
       const data = await getRecord(token, appToken, tableId, recordId);
-      const name = cellText(data[pair.nameField]);
+      const name = nameCell(data[pair.nameField], nameField.type, `第${offset + index + 1}行「${pair.nameField}」`);
       const phone = normalizePhone(cellText(data[pair.phoneField]));
       if (!name || name.length > 100 || !/^1\d{10}$/.test(phone)) throw new Error(`第${offset + index + 1}行请填写姓名和完整11位手机号，修正后重新读取`);
       const id = 'row_' + createHmac('sha256', participantKey).update(JSON.stringify([appToken, tableId, recordId, name, phone])).digest('hex').slice(0, 24);
@@ -71,14 +84,14 @@ export async function resolveTableParticipants(appToken: string, tableId: string
   const fields = await getFields(token, appToken, tableId);
   for (const pair of pairs) {
     if (pair.nameField === pair.phoneField) throw new Error('姓名和手机号不能选择同一字段');
-    if (!fields.some(field => field.field_name === pair.nameField && [1, 3].includes(field.type))) throw new Error(`「${pair.nameField}」必须是文本或单选字段`);
+    if (!fields.some(field => field.field_name === pair.nameField && [1, 3, 11].includes(field.type))) throw new Error(`「${pair.nameField}」必须是文本、单选或人员字段`);
     if (!fields.some(field => field.field_name === pair.phoneField && [1, 13].includes(field.type))) throw new Error(`「${pair.phoneField}」必须是文本或电话号码字段`);
   }
   const signers = new Map<string, Signer>();
   for (const recordId of recordIds) {
     const data = await getRecord(token, appToken, tableId, recordId);
     for (const pair of pairs) {
-      const name = cellText(data[pair.nameField]);
+      const name = nameCell(data[pair.nameField], fields.find(field => field.field_name === pair.nameField)!.type, `「${pair.nameField}」`);
       const phone = normalizePhone(cellText(data[pair.phoneField]));
       if (!name && !phone) continue;
       if (!name || !phone) throw new Error(`「${pair.nameField}」与「${pair.phoneField}」必须同时填写，或同时留空`);

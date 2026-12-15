@@ -53,6 +53,13 @@ db.exec(`
     ON sign_records(session_id, record_id);
   CREATE INDEX IF NOT EXISTS idx_sign_records_signer
     ON sign_records(session_id, signer_id);
+
+  CREATE TABLE IF NOT EXISTS session_entry_writes (
+    session_id      TEXT PRIMARY KEY,
+    config          TEXT NOT NULL,
+    qr_file_token   TEXT,
+    pending_records TEXT NOT NULL
+  );
 `);
 
 // ==================== 迁移: 为旧表添加新列 ====================
@@ -322,4 +329,12 @@ db.exec(`
     scope TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL
   );
 `);
+db.exec(`
+  CREATE TABLE IF NOT EXISTS sms_challenges (
+    challenge_key TEXT PRIMARY KEY, nonce TEXT NOT NULL, code_hash TEXT NOT NULL,
+    expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL
+  );
+`);
+addColumnIfNotExists('identity_auth', 'auth_method', "TEXT NOT NULL DEFAULT 'match'");
+addColumnIfNotExists('signer_auth', 'auth_method', "TEXT NOT NULL DEFAULT 'match'");
 export default db;

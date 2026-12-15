@@ -53,15 +53,15 @@ export function getSessionInfo(sessionId: string): Promise<SessionInfo> {
 
 let authToken = ''
 export function setAuthToken(value: string): void { authToken = value }
-export function verifyPhone(sessionId: string, signerId: string, phone: string): Promise<VerifyPhoneResponse> {
-  return request(`/api/sessions/${sessionId}/verify-phone`, {method:'POST',body:JSON.stringify({signerId,phone})})
+export function verifyPhone(sessionId: string, signerId: string, phone: string, code?: string): Promise<VerifyPhoneResponse> {
+  return request(`/api/sessions/${sessionId}/verify-phone`, {method:'POST',body:JSON.stringify({signerId,phone,code})})
 }
 export function getMyRecords(sessionId: string, signerId: string): Promise<import('@shared/types').SignerRecordItem[]> {
   return request(`/api/sessions/${sessionId}/my-records?signerId=${encodeURIComponent(signerId)}`)
 }
 
-export function verifyIdentity(sessionId: string, name: string, phone: string): Promise<{authToken:string}> {
-  return request(`/api/sessions/${sessionId}/verify-identity`, {method:'POST',body:JSON.stringify({name,phone})})
+export function verifyIdentity(sessionId: string, name: string, phone: string, code?: string): Promise<{authToken:string}> {
+  return request(`/api/sessions/${sessionId}/verify-identity`, {method:'POST',body:JSON.stringify({name,phone,code})})
 }
 export function getMe(sessionId: string): Promise<import('@shared/types').VerifiedSigner> {
   return request(`/api/sessions/${sessionId}/me`)
@@ -103,4 +103,8 @@ export function submitSignature(
       body: JSON.stringify(data),
     }
   )
+}
+
+export function sendSmsCode(sessionId: string, data: { name?: string; signerId?: string; phone: string }): Promise<{retryAfter:number;expiresIn:number}> {
+  return request(`/api/sessions/${sessionId}/send-code`, {method:'POST',body:JSON.stringify(data)})
 }

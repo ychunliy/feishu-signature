@@ -81,6 +81,9 @@
         v-model:signers="signers"
         v-model:status-field="statusField"
         v-model:signature-field="signatureField"
+        v-model:qr-code-field="qrCodeField"
+        v-model:sign-link-field="signLinkField"
+        v-model:auto-create-entry-fields="autoCreateEntryFields"
         v-model:selected-record-id="selectedRecordId"
         :available-fields="availableFieldsForConfig"
         :record-options="recordOptions"
@@ -105,6 +108,9 @@
         :form-name="displayFormName"
         :verify-identity="verifyIdentity"
         :sign-mode="signMode"
+        :entry-writeback="entryWriteback"
+        :retrying-entries="retryingEntries"
+        @retry-entries="handleRetryEntries"
         @copy-link="onCopyLink"
         @download-qr="onDownloadQr"
       />
@@ -176,7 +182,8 @@ import {
   getFieldMetaList,
   checkEditable,
 } from './api/bitable'
-import { createSession, resolveSigners } from './api/server'
+import { createSession, resolveSigners, retrySignEntries } from './api/server'
+import type { EntryWritebackResult } from '@shared/types'
 import type { Signer, SignMode, FieldConfig } from '@shared/types'
 
 // ========== 步骤控制 ==========
@@ -225,6 +232,9 @@ const verifyIdentity = ref(false)
 const signers = ref<Signer[]>([{ id: 'draft-1', name: '', phone: '' }])
 const statusField = ref('签字状态')
 const signatureField = ref('签名图片')
+const qrCodeField = ref('')
+const signLinkField = ref('')
+const autoCreateEntryFields = ref(true)
 const rowNameField = ref('')
 const rowPhoneField = ref('')
 const rowSigners = ref<Signer[]>([])
@@ -241,7 +251,12 @@ function onRowOrderViewChange(viewId: string): void {
 }
 
 watch(fields, list => {
-  rowNameField.value = list.find(f => /^(姓名|客户名称|名称)$/.test(f.name) && [1,3].includes(f.type))?.name || ''
+  qrCodeField.value = ''
+  signLinkField.value = ''
+  rowNameField.value = (
+    list.find(f => /^(姓名|客户名称|名称)$/.test(f.name) && [1,3,11].includes(f.type))
+    || list.find(f => /^姓名[（(]/.test(f.name) && f.type === 11)
+  )?.name || ''
   rowPhoneField.value = list.find(f => /^(手机号码|手机号|联系电话|电话)$/.test(f.name) && [1,13].includes(f.type))?.name || ''
 })
 watch([signMode, rowNameField, rowPhoneField, currentTableId], () => { void loadRowSigners() })
@@ -296,6 +311,10 @@ async function loadRowSigners(): Promise<void> {
 // ========== Step 3 状态 ==========
 const qrCodeUrl = ref('')
 const shareUrl = ref('')
+const createdSessionId = ref('')
+const managementToken = ref('')
+const entryWriteback = ref<EntryWritebackResult>()
+const retryingEntries = ref(false)
 
 // ========== 显示用计算属性 ==========
 const displayFormName = computed(
@@ -574,6 +593,11 @@ async function handleCreate(): Promise<void> {
   if (!rows && (!signers.value.length || signers.value.length > 50)) { showToast('请配置1至50位签字人'); return }
   if (!rows && verifyIdentity.value && signers.value.some(s => !s.name.trim() || !/^1\d{10}$/.test((s.phone || '').replace(/[\s()-]/g, '').replace(/^\+?86(?=1\d{10}$)/, '')))) { showToast('请填写每位签字人的姓名和完整11位手机号'); return }
   if (!fields.value.some(f => f.name === statusField.value && [1,3,7].includes(f.type)) || !fields.value.some(f => f.name === signatureField.value && f.type === 17)) { showToast('请选择签字状态列和签名图片附件列'); return }
+  const protectedColumns = [statusField.value, signatureField.value, ...(rows ? [rowNameField.value, rowPhoneField.value] : [])]
+  if (!autoCreateEntryFields.value && ((qrCodeField.value && (protectedColumns.includes(qrCodeField.value) || !fields.value.some(f => f.name === qrCodeField.value && f.type === 17))) ||
+      (signLinkField.value && (protectedColumns.includes(signLinkField.value) || !fields.value.some(f => f.name === signLinkField.value && [1,15].includes(f.type)))))) {
+    showToast('请选择独立的二维码附件列和在线签字超链接或文本列'); return
+  }
   creating.value = true
 
   try {
@@ -606,11 +630,17 @@ async function handleCreate(): Promise<void> {
       writebackConfig: {
         statusField: statusField.value || '签字状态',
         signatureField: signatureField.value || '签名图片',
+        autoCreateEntryFields: autoCreateEntryFields.value,
+        ...(!autoCreateEntryFields.value && qrCodeField.value ? { qrCodeField: qrCodeField.value } : {}),
+        ...(!autoCreateEntryFields.value && signLinkField.value ? { signLinkField: signLinkField.value } : {}),
       },
     })
 
     qrCodeUrl.value = response.qrCodeUrl
     shareUrl.value = response.shareUrl
+    createdSessionId.value = response.sessionId
+    managementToken.value = response.managementToken || ''
+    entryWriteback.value = response.entryWriteback
     currentStep.value = 3
   } catch (e) {
     createError.value = e instanceof Error ? e.message : '创建失败，请重试'
@@ -621,6 +651,16 @@ async function handleCreate(): Promise<void> {
 }
 
 // ========== 在线预览 ==========
+async function handleRetryEntries(): Promise<void> {
+  if (retryingEntries.value || !createdSessionId.value || !managementToken.value) return
+  retryingEntries.value = true
+  try {
+    entryWriteback.value = await retrySignEntries(createdSessionId.value, managementToken.value)
+  } catch (e) {
+    showToast(e instanceof Error ? e.message : '签字入口写入失败，请重试')
+  } finally { retryingEntries.value = false }
+}
+
 function handlePreview(): void {
   if (selectedFieldIds.value.length === 0) {
     showToast('请先选择至少一个字段')
@@ -634,6 +674,9 @@ function handleRestart(): void {
   currentStep.value = 1
   qrCodeUrl.value = ''
   shareUrl.value = ''
+  createdSessionId.value = ''
+  managementToken.value = ''
+  entryWriteback.value = undefined
 }
 
 // ========== QrResult 事件 ==========

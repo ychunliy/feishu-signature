@@ -24,6 +24,8 @@ import { protectSignature } from './services/signature-url';
 import { PUBLIC_URL } from './services/public-url';
 
 const app = express();
+// Only the local Nginx proxy may supply forwarded client IPs.
+app.set('trust proxy', 'loopback');
 const PORT = parseInt(process.env.PORT || '3001', 10);
 
 // ==================== 中间件 ====================
@@ -97,7 +99,7 @@ app.use('/api/auth/feishu', feishuLoginRouter);
 app.get('/health', (_req, res) => {
   res.json({
     status: 'ok',
-    version: '2026-12-12-hybrid-identity',
+    version: '2026-12-14-sms-verification',
     publicUrl: PUBLIC_URL,
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),

@@ -10,6 +10,7 @@ import type {
   CreateSessionRequest,
   CreateSessionResponse,
   SessionStatus,
+  EntryWritebackResult,
 } from '@shared/types'
 
 const BASE_URL = import.meta.env.VITE_API_BASE_URL || ''
@@ -69,6 +70,10 @@ export function getSessionStatus(
   sessionId: string, managementToken?: string
 ): Promise<SessionStatus> {
   return request<SessionStatus>(`/api/sessions/${sessionId}/status`, managementToken ? {headers:{Authorization:`Bearer ${managementToken}`}} : undefined)
+}
+
+export function retrySignEntries(sessionId: string, managementToken: string): Promise<EntryWritebackResult> {
+  return request(`/api/sessions/${sessionId}/sign-entries/retry`, { method: 'POST', headers: { Authorization: `Bearer ${managementToken}` } })
 }
 
 export function resolveSigners(data: {appToken:string;tableId:string;recordIds:string[];signMode?:import('@shared/types').SignMode;signerFields?:import('@shared/types').SignerFieldPair[];participantMode?:'rows';rowSignerFields?:import('@shared/types').SignerFieldPair}): Promise<import('@shared/types').Signer[]> {

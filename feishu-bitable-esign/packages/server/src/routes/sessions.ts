@@ -24,8 +24,10 @@ import {
 } from '../db';
 import db from '../db';
 import { authorizeSigner, requireSigner, getIdentitySignerIds, issueIdentityToken, matchIdentity, limit, issueManagementToken, isSessionManager } from '../services/auth';
+import { smsRequired, requestSmsCode, consumeSmsCode, SMS_RETRY_SECONDS } from '../services/sms';
 import { ownRecords, mySignerIds, activeSession } from '../services/identity';
 import { feishuLoginEnabled } from './feishu-login';
+import { validateEntryConfig, createEntryJob, writeSignEntries } from '../services/sign-entries';
 import { signatureUrl as makeSignatureUrl } from '../services/signature-url';
 import { resolveParticipants, resolveTableParticipants, resolveManualParticipants, resolveRowParticipants } from '../services/participants';
 import { maskPhone, pendingPredecessor } from '../services/workflow';
@@ -138,11 +140,12 @@ router.post('/', async (req: Request, res: Response) => {
     if (!['single','multi','sequential'].includes(body.signMode)) throw new Error('签字模式无效');
     if (!body.formName?.trim()) throw new Error('请输入确认单名称');
     if (body.identityMode !== undefined && !['hybrid', 'legacy'].includes(body.identityMode)) throw new Error('身份核对方式无效');
+    if (smsRequired() && body.signMode === 'single' && !body.verifyIdentity) throw new Error('已启用短信验证，请选择单人本人信息核对模式并填写姓名和手机号');
     const rowMode = body.participantMode === 'rows';
     const maxRecords = rowMode ? 1000 : 100;
     if (body.recordIds.length > maxRecords || body.recordIds.some(id => typeof id !== 'string' || !id)) throw new Error(`每份确认单支持1至${maxRecords}条记录`);
     if (rowMode && !['multi', 'sequential'].includes(body.signMode)) throw new Error('逐行签字人仅用于多人会签或逐级签字');
-    const verified = body.signMode !== 'single' || body.verifyIdentity;
+    const verified = smsRequired() || body.signMode !== 'single' || body.verifyIdentity;
     let signers: Signer[];
     if (body.participantMode !== undefined && !['manual','rows'].includes(body.participantMode)) throw new Error('签字人配置方式无效');
     if (rowMode) {
@@ -194,11 +197,12 @@ router.post('/', async (req: Request, res: Response) => {
       }
     }
     const shareUrl = `${BASE_URL}/h5/#/v/${sessionId}`;
+    const entryConfig = await validateEntryConfig(body, accessToken);
     const qrCodeUrl = await generateQRCode(shareUrl);
     // Phone columns are verification secrets; do not publish them as H5 display fields.
     const phoneFields = new Set(verified ? body.signerFields?.map(pair => pair.phoneField) || [] : []);
     if (rowMode) phoneFields.add(body.rowSignerFields!.phoneField);
-    const displayFields = (body.fields || []).filter(field => !phoneFields.has(field.name) && !(verified && body.participantMode === 'manual' && (field.type === 13 || /手机|电话/.test(field.name))));
+    const displayFields = (body.fields || []).filter(field => !phoneFields.has(field.name) && field.name !== entryConfig?.qrCodeField && field.name !== entryConfig?.signLinkField && !(verified && body.participantMode === 'manual' && (field.type === 13 || /手机|电话/.test(field.name))));
     db.transaction(() => {
       createSession({
         id: sessionId, app_token: body.appToken, table_id: body.tableId, table_name: body.tableName || '',
@@ -208,6 +212,7 @@ router.post('/', async (req: Request, res: Response) => {
         signature_field: body.writebackConfig?.signatureField || '签名图片', created_at: now.toISOString(), expires_at: expiresAt.toISOString(),
       });
       db.prepare('UPDATE sessions SET identity_mode=? WHERE id=?').run(body.identityMode || 'hybrid', sessionId);
+      if (entryConfig) createEntryJob(sessionId, entryConfig, recordIds);
       for (const signer of signers) for (const recordId of rowMode ? [signer.recordId!] : recordIds) {
         createSignRecord({
         id: uuidv4(), session_id: sessionId, record_id: recordId, signer_id: signer.id, status: 'pending',
@@ -215,8 +220,18 @@ router.post('/', async (req: Request, res: Response) => {
       });
       }
     })();
-    sendSuccess<CreateSessionResponse>(res, { sessionId, qrCodeUrl, shareUrl, managementToken: issueManagementToken(getSession(sessionId)!) });
+    const session = getSession(sessionId)!;
+    const entryWriteback = entryConfig ? await writeSignEntries(session) : undefined;
+    sendSuccess<CreateSessionResponse>(res, { sessionId, qrCodeUrl, shareUrl, managementToken: issueManagementToken(session), entryWriteback });
   } catch (err) { sendError(res, err instanceof Error ? err.message : '创建会话失败'); }
+});
+
+router.post('/:sessionId/sign-entries/retry', async (req, res) => {
+  try {
+    const row = activeSession(req.params.sessionId);
+    if (!isSessionManager(req, row)) throw new Error('仅创建者可以重试写入签字入口');
+    sendSuccess(res, await writeSignEntries(row));
+  } catch (err) { sendError(res, err instanceof Error ? err.message : '签字入口写入失败'); }
 });
 
 /**
@@ -233,6 +248,7 @@ router.get('/:sessionId', (req: Request, res: Response) => {
     }
 
     if (new Date(row.expires_at).getTime() <= Date.now()) throw new Error('会话已过期');
+    if (smsRequired() && !row.verify_identity) throw new Error('此确认单未预留手机号，请联系制表人重新生成');
     const session = parseSessionRow(row);
 
     if (row.identity_mode === 'hybrid' && row.verify_identity) {
@@ -241,7 +257,7 @@ router.get('/:sessionId', (req: Request, res: Response) => {
       const own = session.signers.filter(s => ids.includes(s.id));
       sendSuccess(res, {
         sessionId, formName: row.form_name, tableName: row.table_name, signMode: row.sign_mode,
-        verifyIdentity: true, identityMode: 'hybrid', feishuLoginEnabled: feishuLoginEnabled(), identityVerified: ids.length > 0,
+        verifyIdentity: true, smsRequired: smsRequired(), identityMode: 'hybrid', feishuLoginEnabled: feishuLoginEnabled(), identityVerified: ids.length > 0,
         fields: ids.length ? session.fields_config : [], recordIds: [...new Set(records.map(r => r.recordId))],
         signers: own.map(s => {
           const mine = records.filter(r => r.signerId === s.id);
@@ -259,6 +275,7 @@ router.get('/:sessionId', (req: Request, res: Response) => {
       tableName: session.table_name,
       signMode: session.sign_mode,
       verifyIdentity: session.verify_identity,
+      smsRequired: smsRequired(),
       fields: session.fields_config,
       recordIds: session.record_ids,
       signers: session.signers.map(s => {
@@ -278,22 +295,43 @@ router.get('/:sessionId', (req: Request, res: Response) => {
 /**
  * POST /:sessionId/verify-phone - 完整手机号匹配
  *
- * 与创建确认单时保存的预留完整手机号核对，不发送短信
+ * 核对预留手机号；启用短信验证时必须同时验证一次性验证码
  *
  * 请求体: { signerId: string, phone: string }
  * 响应:   VerifyPhoneResponse
  */
+router.post('/:sessionId/send-code', async (req, res) => {
+  try {
+    const row = activeSession(req.params.sessionId);
+    if (!smsRequired()) throw new Error('短信验证未启用');
+    if (!row.verify_identity) throw new Error('此确认单未预留手机号，请联系制表人重新生成');
+    limit('sms:request:' + (req.ip || 'unknown'), 30, 300000);
+    let matched: Signer[];
+    if (row.identity_mode === 'hybrid') {
+      matched = matchIdentity(row, req.body.phone, typeof req.body.name === 'string' ? req.body.name : '');
+    } else {
+      const signer = (JSON.parse(row.signers) as Signer[]).find(s => s.id === req.body.signerId);
+      if (!signer || typeof req.body.phone !== 'string') throw new Error('手机号与预留信息不一致');
+      matched = [signer];
+    }
+    await requestSmsCode(row, matched, req.body.phone, req.ip || 'unknown');
+    sendSuccess(res, { retryAfter: SMS_RETRY_SECONDS, expiresIn: 300 });
+  } catch (e) { sendError(res, e instanceof Error ? e.message : '短信发送失败'); }
+});
+
 router.post('/:sessionId/verify-phone', (req, res) => {
   try {
     const row = getSession(req.params.sessionId);
     if (!row || new Date(row.expires_at).getTime() <= Date.now()) throw new Error('会话不存在或已过期');
+    if (smsRequired() && !row.verify_identity) throw new Error('此确认单未预留手机号，请联系制表人重新生成');
     if (row.identity_mode === 'hybrid' && row.verify_identity) throw new Error('请使用本人姓名和完整手机号核对');
     const signers = JSON.parse(row.signers) as Signer[];
     const signer = row.verify_identity ? signers.find(s => s.id === req.body.signerId) : signers[0];
     if (!signer) throw new Error('请选择签字人');
     const previous = pendingPredecessor(row.sign_mode as SignMode, signers, getSignRecordsBySession(row.id), signer.id);
     if (previous) throw new Error(`请等待${previous.name}完成签字`);
-    const authToken = row.verify_identity ? authorizeSigner(row, signer, req.body.phone, req.ip || 'unknown') : undefined;
+    if (row.verify_identity && smsRequired()) consumeSmsCode(row, [signer], req.body.phone, req.body.code);
+    const authToken = row.verify_identity ? authorizeSigner(row, signer, req.body.phone, req.ip || 'unknown', smsRequired()) : undefined;
     sendSuccess<VerifyPhoneResponse>(res, {
       verified: true, authToken, formName: row.form_name, signMode: row.sign_mode as SignMode,
       signer: { signerId: signer.id, name: signer.name, phone: signer.phone ? maskPhone(signer.phone) : '', records: getSignRecordsBySigner(row.id, signer.id).map(r => ({
@@ -310,7 +348,8 @@ router.post('/:sessionId/verify-identity', (req, res) => {
     if (!row.verify_identity || row.identity_mode !== 'hybrid') throw new Error('此确认单不支持该核对方式');
     limit(`identity:${row.id}:${req.ip}`, 30, 300000);
     const signers = matchIdentity(row, req.body.phone, typeof req.body.name === 'string' ? req.body.name : '');
-    const authToken = issueIdentityToken(row, signers.map(s => s.id));
+    consumeSmsCode(row, signers, req.body.phone, req.body.code);
+    const authToken = issueIdentityToken(row, signers.map(s => s.id), smsRequired() ? 'sms' : 'match');
     sendSuccess(res, { authToken });
   } catch (e) { sendError(res, e instanceof Error ? e.message : '核对失败'); }
 });

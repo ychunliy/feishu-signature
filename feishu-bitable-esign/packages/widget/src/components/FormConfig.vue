@@ -1,5 +1,5 @@
 <template>
-  <div class="form-config">
+  <div class="     form-config">
     <section class="card">
       <h3>确认单名称</h3>
       <input :value="formName" aria-label="确认单名称" placeholder="请输入确认单名称" maxlength="100" @input="emit('update:formName', ($event.target as HTMLInputElement).value)" />
@@ -32,15 +32,16 @@
       </label>
       <label>姓名列
         <select :value="rowNameField" aria-label="表格姓名列" @change="emit('update:rowNameField', ($event.target as HTMLSelectElement).value)">
-          <option value="">请选择姓名列</option><option v-for="f in availableFields.filter(f => [1,3].includes(f.type))" :key="f.id" :value="f.name">{{ f.name }}</option>
+          <option value="">请选择姓名列</option><option v-for="f in availableFields.filter(f => [1,3,11].includes(f.type))" :key="f.id" :value="f.name">{{ f.name }}</option>
         </select>
       </label>
+      <p>姓名支持文本、单选和人员字段。人员字段每格请选择一人，读取其显示姓名；手机号使用下方所选列。</p>
       <label>手机号列
         <select :value="rowPhoneField" aria-label="表格手机号列" @change="emit('update:rowPhoneField', ($event.target as HTMLSelectElement).value)">
           <option value="">请选择手机号列</option><option v-for="f in availableFields.filter(f => [1,13].includes(f.type))" :key="f.id" :value="f.name">{{ f.name }}</option>
         </select>
       </label>
-      <p>{{ signMode === 'sequential' ? '按所选表格视图从上到下读取名单' : '自动读取当前数据表的所有行' }}，每行对应一位独立签字人，最多1000行，默认全选，可勾选本次参与的人。{{ signMode === 'sequential' ? '勾选的人按表格从上到下依次签字，前一位签完后，下一位才能签。调整表格顺序后请重新读取名单，新建确认单后顺序固定。' : '名单按姓名拼音排列，各人可独立签字。' }}仅勾选的人参与本次签字，每人只查看和签署自己的记录。内部优先用飞书账号识别预留手机号；外部填写本人姓名和完整手机号核对，不发送短信。逐级模式可提前查看本人内容，轮到后自动开放签名。重新读取名单后恢复全选。</p>
+      <p>{{ signMode === 'sequential' ? '按所选表格视图从上到下读取名单' : '自动读取当前数据表的所有行' }}，每行对应一位独立签字人，最多1000行，默认全选，可勾选本次参与的人。{{ signMode === 'sequential' ? '勾选的人按表格从上到下依次签字，前一位签完后，下一位才能签。调整表格顺序后请重新读取名单，新建确认单后顺序固定。' : '名单按姓名拼音排列，各人可独立签字。' }}仅勾选的人参与本次签字，每人只查看和签署自己的记录。内部优先用飞书账号识别预留手机号；外部填写本人姓名和完整手机号核对；启用短信验证时，还需输入手机收到的验证码。逐级模式可提前查看本人内容，轮到后自动开放签名。重新读取名单后恢复全选。</p>
       <button type="button" :disabled="rowLoading" @click="emit('reload-rows')">{{ rowLoading ? '正在读取…' : '重新读取表格名单' }}</button>
       <p v-if="rowError" role="alert">{{ rowError }}</p>
       <p v-else-if="rowLoading">正在核对表格姓名和手机号…</p>
@@ -75,8 +76,29 @@
           </div>
         </div>
       </div>
-      <p v-if="verifyIdentity">签字时用飞书账号识别，或填写与这里一致的姓名和完整手机号。不展示全员名单，不发送短信。姓名和手机号仅作信息核对，知道这些信息的人仍可能冒用。</p>
+      <p v-if="verifyIdentity">签字时用飞书账号识别，或填写与这里一致的姓名和完整手机号。不展示全员名单。启用短信验证时还需输入验证码；未启用时仅核对信息，知道姓名和号码的人仍可能冒用。</p>
       <p v-else>打开签字链接即可签字，不需要手机号。</p>
+    </section>
+    <section class="card">
+      <h3>表格中的签字入口</h3>
+      <label class="entry-auto">
+        <input type="checkbox" aria-label="自动生成并写入二维码和链接" :checked="autoCreateEntryFields" @change="emit('update:autoCreateEntryFields', ($event.target as HTMLInputElement).checked)" />
+        <span>自动生成并写入二维码和链接</span>
+      </label>
+      <p v-if="autoCreateEntryFields">点击创建时，自动补齐「签字二维码」附件列和「在线签字」超链接列，已有同名且类型正确的列会直接复用，无需提前建列。</p>
+      <template v-else>
+      <label>签字二维码列（选填）
+        <select :value="qrCodeField" aria-label="签字二维码列" @change="emit('update:qrCodeField', ($event.target as HTMLSelectElement).value)">
+          <option value="">不写入二维码</option><option v-for="f in entryFields.filter(f => f.type === 17)" :key="f.id" :value="f.name">{{ f.name }}</option>
+        </select>
+      </label>
+      <label>在线签字列（选填）
+        <select :value="signLinkField" aria-label="在线签字列" @change="emit('update:signLinkField', ($event.target as HTMLSelectElement).value)">
+          <option value="">不写入链接</option><option v-for="f in entryFields.filter(f => [1,15].includes(f.type))" :key="f.id" :value="f.name">{{ f.name }}</option>
+        </select>
+      </label>
+      </template>
+      <p>创建后写入本次参与的行，替换所选入口列的原内容；二维码和链接有效期为7天。{{ signMode === 'sequential' ? '本批次所有参与行共用一个二维码和链接；后续人员提前进入可查看本人内容，轮到后自动开放签名。' : signMode === 'multi' ? '参与行写入本批次入口，核对身份后各人独立签署本人的记录。' : '入口写入所选的签字记录。' }}</p>
     </section>
     <section class="card">
       <h3>回写到多维表格</h3>
@@ -101,6 +123,8 @@ import type { SignMode, Signer, FieldConfig } from '@shared/types'
 const props = defineProps<{
   formName: string; signMode: SignMode; verifyIdentity: boolean; signers: Signer[]
   statusField: string; signatureField: string; selectedRecordId: string
+  qrCodeField: string; signLinkField: string
+  autoCreateEntryFields: boolean
   recordOptions: { recordId: string; label: string }[]; availableFields: FieldConfig[]
   rowNameField: string; rowPhoneField: string; rowSigners: Signer[]; rowLoading: boolean; rowError: string
   rowSignerIds: string[]
@@ -113,6 +137,9 @@ const emit = defineEmits<{
   (e: 'update:signers', v: Signer[]): void
   (e: 'update:statusField', v: string): void
   (e: 'update:signatureField', v: string): void
+  (e: 'update:qrCodeField', v: string): void
+  (e: 'update:signLinkField', v: string): void
+  (e: 'update:autoCreateEntryFields', v: boolean): void
   (e: 'update:selectedRecordId', v: string): void
   (e: 'update:rowNameField', v: string): void
   (e: 'update:rowPhoneField', v: string): void
@@ -127,6 +154,7 @@ const modes = [
   { key: 'sequential', title: '逐级签字', desc: '每行一人，按顺序签字' },
 ]
 const selectedMode = computed(() => props.signMode === 'single' && !props.verifyIdentity ? 'plain' : props.signMode)
+const entryFields = computed(() => props.availableFields.filter(f => ![props.statusField, props.signatureField, props.rowNameField, props.rowPhoneField].includes(f.name)))
 const allRowsSelected = computed(() => props.rowSigners.length > 0 && props.rowSigners.every(s => props.rowSignerIds.includes(s.id)))
 function toggleRow(id: string, checked: boolean): void {
   const chosen = new Set(props.rowSignerIds)
@@ -146,6 +174,7 @@ function editSigner(index: number, key: 'name' | 'phone', value: string) { emit(
 </script>
 
 <style scoped>
+.entry-auto{display:flex;align-items:center;gap:8px;cursor:pointer}.entry-auto input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:#3370ff;flex-shrink:0}
 .selection-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:13px;color:#707887}.row-choice{align-items:center;cursor:pointer;color:#1f2329}.row-choice input[type=checkbox]{display:inline-block;flex-shrink:0;width:18px;height:18px;margin:0;accent-color:#3370ff}.selection-toolbar .row-choice{display:flex;gap:8px}.row-choice.row-selected{background:#edf3ff}
 .form-config{display:flex;flex-direction:column;gap:14px}.card{padding:18px;background:#fff;border:1px solid #e5e7eb;border-radius:12px}h3{font-size:15px;margin:0 0 12px;color:#1f2329}.count{color:#7c91b5;font-size:13px;font-weight:400}input,select{box-sizing:border-box;width:100%;min-width:0;padding:10px;border:1px solid #d5d9e0;border-radius:8px;background:#fff;font:inherit;color:#1f2329}input:focus,select:focus{outline:2px solid #b4caff;outline-offset:1px}.modes{display:grid;grid-template-columns:1fr 1fr;gap:10px}.modes button{min-width:0}button{padding:12px;border:1px solid #d5d9e0;border-radius:8px;background:#fff;cursor:pointer;text-align:left}button.active{border-color:#3370ff;background:#edf3ff;color:#245bdb}button:disabled{opacity:.5;cursor:default}small{display:block;margin-top:6px;color:#707887;font-size:12px;line-height:1.5}p{font-size:13px;color:#707887;line-height:1.7}label{display:block;margin:12px 0;font-size:13px;color:#7b8798}input,select{display:block;margin-top:8px}input::placeholder{color:#a8b2c0}.signer-list{display:flex;flex-direction:column;gap:12px}.signer-card{display:flex;align-items:flex-start;position:relative;gap:10px;padding:14px 12px;background:#f6f7f9;border-radius:9px}.signer-number{display:grid;place-items:center;flex-shrink:0;width:23px;height:23px;margin-top:2px;border-radius:50%;background:#3370ff;color:#fff;font-size:13px}.signer-inputs{flex:1;min-width:0;padding-right:18px}.signer-inputs label{margin:0 0 14px}.signer-inputs label:last-child{margin-bottom:0}.signer-inputs input{background:transparent;border-color:transparent;padding-left:8px}.signer-inputs input:focus{background:#fff;border-color:#b4caff}.remove{position:absolute;right:8px;top:12px;border:0;padding:2px 6px;color:#8f959e;font-size:20px}.add{border:0;color:#3370ff;padding:16px 0 4px;font-size:14px}.order{padding:10px;background:#edf3ff;border-radius:8px;color:#245bdb;overflow-wrap:anywhere}@media(max-width:350px){.modes{grid-template-columns:1fr}.card{padding:14px}}
 </style>

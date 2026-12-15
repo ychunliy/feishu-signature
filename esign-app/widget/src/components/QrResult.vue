@@ -26,6 +26,11 @@
       此链接使用本机地址，仅供电脑测试。请连接公网签字服务后重新创建，手机才能扫码打开。
     </p>
 
+    <div v-if="entryWriteback" class="entry-writeback" :class="{ failed: !entryWriteback.success }" role="status">
+      <p>{{ entryWriteback.message }}</p>
+      <button v-if="!entryWriteback.success" :disabled="retryingEntries" @click="emit('retry-entries')">{{ retryingEntries ? '正在重试…' : '重试写入签字入口' }}</button>
+    </div>
+
     <!-- 确认单标题卡片 -->
     <div class="form-title-card">
       <span class="title-bar"></span>
@@ -139,7 +144,7 @@
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import type { SignMode } from '@shared/types'
+import type { SignMode, EntryWritebackResult } from '@shared/types'
 
 const props = defineProps<{
   /** 二维码图片 URL */
@@ -150,11 +155,14 @@ const props = defineProps<{
   formName: string
   verifyIdentity?: boolean
   signMode?: SignMode
+  entryWriteback?: EntryWritebackResult
+  retryingEntries?: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'copy-link', url: string): void
   (e: 'download-qr', url: string): void
+  (e: 'retry-entries'): void
 }>()
 
 const shareLinkInput = ref<HTMLTextAreaElement | null>(null)
@@ -220,6 +228,7 @@ function handleDownloadQr(): void {
 </script>
 
 <style scoped>
+.entry-writeback{padding:12px 16px;margin-bottom:16px;background:#eaf9f1;border-radius:8px;color:#16734b;font-size:13px;line-height:1.7}.entry-writeback.failed{background:#fff4df;color:#8f4e00}.entry-writeback p{margin:0}.entry-writeback button{margin-top:8px;padding:8px 12px;border:1px solid currentColor;border-radius:6px;background:#fff;color:inherit;cursor:pointer}.entry-writeback button:disabled{opacity:.5}
 .qr-result {
   padding: 8px 0 16px;
 }
