@@ -69,6 +69,8 @@ export interface CreateSessionRequest {
   recordIds: string[]
   /** manual 为手动名单；rows 为每行独立签字人 */
   participantMode?: 'manual' | 'rows'
+  /** 逐级模式下确认整批内容，签名仅回写各签字人所在行 */
+  batchConfirm?: boolean
   /** 逐行签字共用的姓名、手机号列 */
   rowSignerFields?: SignerFieldPair
   /** 逐行模式勾选的签字人 ID；省略时兼容旧版全选，空数组不允许创建 */
@@ -167,6 +169,7 @@ export interface SessionDetail {
   fields: FieldConfig[]
   /** 该记录的字段数据 */
   recordData: Record<string, unknown>
+  batchRecords?: { recordId: string; recordData: Record<string, unknown> }[]
   /** 记录 ID */
   recordId: string
   /** 当前签字人信息 */

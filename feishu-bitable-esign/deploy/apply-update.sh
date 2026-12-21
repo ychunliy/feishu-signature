@@ -3,6 +3,8 @@
 set -euo pipefail
 TARGET=/www/wwwroot/feishu-signature/feishu-bitable-esign
 SOURCE="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$SOURCE"
+sha256sum -c SHA256SUMS.txt >/dev/null
 [[ "$(realpath "$TARGET")" == "$TARGET" ]] || { echo '项目目录不符合预期'; exit 1; }
 [[ -f "$TARGET/packages/server/.env" ]] || { echo '未找到服务器 .env，请先在服务器上配置凭证'; exit 1; }
 [[ "$SOURCE" != "$TARGET" ]] || { echo '请将更新包解压至独立目录，避免覆盖尚未备份的文件'; exit 1; }
@@ -69,7 +71,7 @@ node deploy/check-live.cjs --local
 pm2 startOrRestart deploy/ecosystem.config.js --update-env
 ready=0
 for attempt in {1..15}; do
-  if curl --fail --silent --max-time 2 http://127.0.0.1:3001/health | node -e 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>{try{const h=JSON.parse(s);if(h.status!=="ok"||h.version!=="2026-12-14-sms-verification")process.exitCode=1;}catch{process.exitCode=1;}})'; then
+  if curl --fail --silent --max-time 2 http://127.0.0.1:3001/health | node -e 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>{try{const h=JSON.parse(s);if(h.status!=="ok"||h.version!=="batch-sequential-v1")process.exitCode=1;}catch{process.exitCode=1;}})'; then
     ready=1
     break
   fi
@@ -78,6 +80,6 @@ done
 [[ "$ready" == 1 ]] || { echo '更新后的服务未通过启动检查'; false; }
 pm2 save
 trap - ERR
-echo '服务已更新，开始验证公网和飞书读取权限。'
+echo '服务已更新，开始验证公网版本、签字页面和插件页面。'
 node deploy/check-live.cjs --public
 echo "更新完成；备份目录：$BACKUP"

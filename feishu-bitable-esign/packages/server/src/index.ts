@@ -99,7 +99,7 @@ app.use('/api/auth/feishu', feishuLoginRouter);
 app.get('/health', (_req, res) => {
   res.json({
     status: 'ok',
-    version: '2026-12-14-sms-verification',
+    version: 'batch-sequential-v1',
     publicUrl: PUBLIC_URL,
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),

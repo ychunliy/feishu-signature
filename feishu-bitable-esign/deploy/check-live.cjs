@@ -28,7 +28,7 @@ async function main() {
     const healthResponse = await fetch(publicUrl + '/health', { signal: AbortSignal.timeout(15000) });
     if (!healthResponse.ok) throw new Error('公网健康检查 HTTP ' + healthResponse.status);
     const health = await healthResponse.json();
-    if (health.status !== 'ok' || health.version !== '2026-12-14-sms-verification' || health.publicUrl !== publicUrl) throw new Error('公网服务版本或 BASE_URL 不匹配');
+    if (health.status !== 'ok' || health.version !== 'batch-sequential-v1' || health.publicUrl !== publicUrl) throw new Error('公网服务版本或 BASE_URL 不匹配');
     const page = await fetch(publicUrl + '/h5/', { signal: AbortSignal.timeout(15000) });
     if (!page.ok) throw new Error('公网 H5 页面无法访问');
     const html = await page.text();
@@ -36,7 +36,17 @@ async function main() {
     if (!script) throw new Error('公网 H5 页面缺少脚本');
     const asset = await fetch(new URL(script[1], publicUrl + '/h5/'), { signal: AbortSignal.timeout(15000) });
     if (!asset.ok || !/javascript/.test(asset.headers.get('content-type') || '')) throw new Error('公网 H5 脚本无法加载');
-    console.log('公网版本、H5 页面和脚本检查通过');
+    const widgetPage = await fetch(publicUrl + '/widget/', { signal: AbortSignal.timeout(15000) });
+    if (!widgetPage.ok) throw new Error('公网插件页面无法访问');
+    const widgetHtml = await widgetPage.text();
+    const widgetScript = widgetHtml.match(/<script[^>]+src="([^"]+)"/);
+    if (!widgetScript) throw new Error('公网插件页面缺少脚本');
+    const widgetAsset = await fetch(new URL(widgetScript[1], publicUrl + '/widget/'), { signal: AbortSignal.timeout(15000) });
+    if (!widgetAsset.ok || !/javascript/.test(widgetAsset.headers.get('content-type') || '')) throw new Error('公网插件脚本无法加载');
+    console.log('公网版本、H5、插件页面和脚本检查通过（未发送短信或写入表格）');
+    // Historical test tables may be deleted or no longer authorized. Only read
+    // business tables when the operator explicitly asks for a table check.
+    if (!args.has('--table')) return;
   }
   async function json(url, options) {
     const response = await fetch(url, { ...options, signal: AbortSignal.timeout(15000) });
