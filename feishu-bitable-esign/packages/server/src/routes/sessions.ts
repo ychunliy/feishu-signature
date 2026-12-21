@@ -123,9 +123,9 @@ function transformRecordData(
  */
 router.post('/participants', async (req, res) => {
   try {
-    const { appToken, tableId, recordIds, personField, signerFields, participantMode, rowSignerFields, signMode } = req.body;
+    const { appToken, tableId, recordIds, personField, signerFields, participantMode, rowSignerFields, signMode, batchConfirm } = req.body;
     const signers = participantMode === 'rows'
-      ? await resolveRowParticipants(appToken, tableId, recordIds, rowSignerFields, signMode === 'sequential')
+      ? await resolveRowParticipants(appToken, tableId, recordIds, rowSignerFields, signMode === 'sequential', signMode === 'sequential' && batchConfirm === true)
       : signerFields !== undefined || !personField
       ? await resolveTableParticipants(appToken, tableId, recordIds, signerFields)
       : await resolveParticipants(appToken, tableId, recordIds, personField);
@@ -140,16 +140,25 @@ router.post('/', async (req: Request, res: Response) => {
     if (!['single','multi','sequential'].includes(body.signMode)) throw new Error('签字模式无效');
     if (!body.formName?.trim()) throw new Error('请输入确认单名称');
     if (body.identityMode !== undefined && !['hybrid', 'legacy'].includes(body.identityMode)) throw new Error('身份核对方式无效');
-    if (smsRequired() && body.signMode === 'single' && !body.verifyIdentity) throw new Error('已启用短信验证，请选择单人本人信息核对模式并填写姓名和手机号');
     const rowMode = body.participantMode === 'rows';
+    if (body.batchConfirm !== undefined && typeof body.batchConfirm !== 'boolean') throw new Error('整批确认配置无效');
+    const batchConfirm = body.batchConfirm === true;
+    if (batchConfirm && (!rowMode || body.signMode !== 'sequential')) throw new Error('整批确认仅用于表格逐级签字');
+    let contentRecordIds: string[] = [];
     const maxRecords = rowMode ? 1000 : 100;
     if (body.recordIds.length > maxRecords || body.recordIds.some(id => typeof id !== 'string' || !id)) throw new Error(`每份确认单支持1至${maxRecords}条记录`);
     if (rowMode && !['multi', 'sequential'].includes(body.signMode)) throw new Error('逐行签字人仅用于多人会签或逐级签字');
-    const verified = smsRequired() || body.signMode !== 'single' || body.verifyIdentity;
+    const verified = body.signMode !== 'single' || body.verifyIdentity;
     let signers: Signer[];
     if (body.participantMode !== undefined && !['manual','rows'].includes(body.participantMode)) throw new Error('签字人配置方式无效');
     if (rowMode) {
-      signers = await resolveRowParticipants(body.appToken, body.tableId, body.recordIds, body.rowSignerFields!, body.signMode === 'sequential');
+      signers = await resolveRowParticipants(body.appToken, body.tableId, body.recordIds, body.rowSignerFields!, body.signMode === 'sequential', batchConfirm);
+      if (batchConfirm) {
+        const signerRows = new Set(signers.map(s => s.recordId!));
+        contentRecordIds = [...new Set(body.recordIds)].filter(id => !signerRows.has(id));
+        // Tables containing only signer rows can also be confirmed as one batch.
+        if (!contentRecordIds.length) contentRecordIds = [...new Set(body.recordIds)];
+      }
       if (body.rowSignerIds !== undefined) {
         if (!Array.isArray(body.rowSignerIds) || !body.rowSignerIds.length || body.rowSignerIds.length > 1000 || body.rowSignerIds.some(id => typeof id !== 'string' || !id)) throw new Error('请至少勾选一位签字人，最多1000位');
         const chosen = new Set(body.rowSignerIds);
@@ -212,6 +221,7 @@ router.post('/', async (req: Request, res: Response) => {
         signature_field: body.writebackConfig?.signatureField || '签名图片', created_at: now.toISOString(), expires_at: expiresAt.toISOString(),
       });
       db.prepare('UPDATE sessions SET identity_mode=? WHERE id=?').run(body.identityMode || 'hybrid', sessionId);
+      if (batchConfirm) db.prepare('UPDATE sessions SET content_record_ids=? WHERE id=?').run(JSON.stringify(contentRecordIds), sessionId);
       if (entryConfig) createEntryJob(sessionId, entryConfig, recordIds);
       for (const signer of signers) for (const recordId of rowMode ? [signer.recordId!] : recordIds) {
         createSignRecord({
@@ -248,7 +258,6 @@ router.get('/:sessionId', (req: Request, res: Response) => {
     }
 
     if (new Date(row.expires_at).getTime() <= Date.now()) throw new Error('会话已过期');
-    if (smsRequired() && !row.verify_identity) throw new Error('此确认单未预留手机号，请联系制表人重新生成');
     const session = parseSessionRow(row);
 
     if (row.identity_mode === 'hybrid' && row.verify_identity) {
@@ -275,7 +284,7 @@ router.get('/:sessionId', (req: Request, res: Response) => {
       tableName: session.table_name,
       signMode: session.sign_mode,
       verifyIdentity: session.verify_identity,
-      smsRequired: smsRequired(),
+      smsRequired: !!row.verify_identity && smsRequired(),
       fields: session.fields_config,
       recordIds: session.record_ids,
       signers: session.signers.map(s => {
@@ -308,7 +317,7 @@ router.post('/:sessionId/send-code', async (req, res) => {
     limit('sms:request:' + (req.ip || 'unknown'), 30, 300000);
     let matched: Signer[];
     if (row.identity_mode === 'hybrid') {
-      matched = matchIdentity(row, req.body.phone, typeof req.body.name === 'string' ? req.body.name : '');
+      matched = matchIdentity(row, req.body.phone, typeof req.body.name === 'string' ? req.body.name : undefined);
     } else {
       const signer = (JSON.parse(row.signers) as Signer[]).find(s => s.id === req.body.signerId);
       if (!signer || typeof req.body.phone !== 'string') throw new Error('手机号与预留信息不一致');
@@ -323,8 +332,7 @@ router.post('/:sessionId/verify-phone', (req, res) => {
   try {
     const row = getSession(req.params.sessionId);
     if (!row || new Date(row.expires_at).getTime() <= Date.now()) throw new Error('会话不存在或已过期');
-    if (smsRequired() && !row.verify_identity) throw new Error('此确认单未预留手机号，请联系制表人重新生成');
-    if (row.identity_mode === 'hybrid' && row.verify_identity) throw new Error('请使用本人姓名和完整手机号核对');
+    if (row.identity_mode === 'hybrid' && row.verify_identity) throw new Error('请使用完整手机号核对');
     const signers = JSON.parse(row.signers) as Signer[];
     const signer = row.verify_identity ? signers.find(s => s.id === req.body.signerId) : signers[0];
     if (!signer) throw new Error('请选择签字人');
@@ -347,7 +355,7 @@ router.post('/:sessionId/verify-identity', (req, res) => {
     const row = activeSession(req.params.sessionId);
     if (!row.verify_identity || row.identity_mode !== 'hybrid') throw new Error('此确认单不支持该核对方式');
     limit(`identity:${row.id}:${req.ip}`, 30, 300000);
-    const signers = matchIdentity(row, req.body.phone, typeof req.body.name === 'string' ? req.body.name : '');
+    const signers = matchIdentity(row, req.body.phone, typeof req.body.name === 'string' ? req.body.name : undefined);
     consumeSmsCode(row, signers, req.body.phone, req.body.code);
     const authToken = issueIdentityToken(row, signers.map(s => s.id), smsRequired() ? 'sms' : 'match');
     sendSuccess(res, { authToken });
@@ -426,6 +434,7 @@ router.get(
 
       // 从飞书获取记录数据 (自动获取 token)
       let recordData: Record<string, unknown> = {};
+      let batchRecords: SessionDetail['batchRecords'];
       try {
         const accessToken = await getTenantAccessToken();
         const rawData = await getRecord(
@@ -435,6 +444,18 @@ router.get(
           recordId
         );
         recordData = transformRecordData(rawData, session.fields_config);
+        if (row.content_record_ids && req.query.progressOnly !== '1') {
+          const ids = JSON.parse(row.content_record_ids) as string[];
+          batchRecords = [];
+          // Only authenticated signers can read the shared content; never expand
+          // their signing/writeback record IDs to include other signers' rows.
+          for (let i = 0; i < ids.length; i += 10) {
+            batchRecords.push(...await Promise.all(ids.slice(i, i + 10).map(async id => ({
+              recordId: id,
+              recordData: transformRecordData(await getRecord(accessToken, session.app_token, session.table_id, id), session.fields_config),
+            }))));
+          }
+        }
       } catch (err) {
         console.error('[获取飞书记录] 失败:', err);
         throw new Error('无法读取飞书记录，请联系管理员检查应用配置和表格权限');
@@ -480,6 +501,7 @@ router.get(
         verifyIdentity: session.verify_identity,
         fields: session.fields_config,
         recordData,
+        ...(batchRecords ? { batchRecords } : {}),
         recordId,
         currentSigner,
         isSigned,

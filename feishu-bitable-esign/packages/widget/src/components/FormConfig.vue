@@ -24,6 +24,11 @@
     </section>
     <section v-if="signMode !== 'single'" class="card">
       <h3>表格签字人（每行一人）</h3>
+      <label v-if="signMode === 'sequential'" class="entry-auto">
+        <input type="checkbox" aria-label="整批数据确认" :checked="batchConfirm" @change="emit('update:batchConfirm', ($event.target as HTMLInputElement).checked)" />
+        <span>整批数据确认</span>
+      </label>
+      <p v-if="signMode === 'sequential' && batchConfirm">签字人员和手机号均为空的行作为业务内容；填写两项的行作为签字人。签字人按行顺序确认同一批业务内容，各签一次，签名和状态回写到各自所在行。只填一项时需补全。取消勾选可恢复每人只签自己一行。</p>
       <label v-if="signMode === 'sequential'">顺序来源视图
         <select :value="rowOrderViewId" aria-label="顺序来源视图" :disabled="rowLoading" @change="emit('update:rowOrderViewId', ($event.target as HTMLSelectElement).value)">
           <option value="">请选择表格视图</option>
@@ -41,7 +46,7 @@
           <option value="">请选择手机号列</option><option v-for="f in availableFields.filter(f => [1,13].includes(f.type))" :key="f.id" :value="f.name">{{ f.name }}</option>
         </select>
       </label>
-      <p>{{ signMode === 'sequential' ? '按所选表格视图从上到下读取名单' : '自动读取当前数据表的所有行' }}，每行对应一位独立签字人，最多1000行，默认全选，可勾选本次参与的人。{{ signMode === 'sequential' ? '勾选的人按表格从上到下依次签字，前一位签完后，下一位才能签。调整表格顺序后请重新读取名单，新建确认单后顺序固定。' : '名单按姓名拼音排列，各人可独立签字。' }}仅勾选的人参与本次签字，每人只查看和签署自己的记录。内部优先用飞书账号识别预留手机号；外部填写本人姓名和完整手机号核对；启用短信验证时，还需输入手机收到的验证码。逐级模式可提前查看本人内容，轮到后自动开放签名。重新读取名单后恢复全选。</p>
+      <p>{{ signMode === 'sequential' ? '按所选表格视图从上到下读取名单' : '自动读取当前数据表的所有行' }}，最多1000行，默认全选，可勾选本次参与的人。{{ signMode === 'sequential' ? '前一位签完后下一位才能签，调整表格顺序后请重新读取名单。' : '名单按姓名拼音排列，每人仅查看并独立签署自己的记录。' }}仅勾选的人参与签字。可用飞书账号识别，或输入预留手机号核对；启用短信时需验证码。重新读取名单后恢复全选。</p>
       <button type="button" :disabled="rowLoading" @click="emit('reload-rows')">{{ rowLoading ? '正在读取…' : '重新读取表格名单' }}</button>
       <p v-if="rowError" role="alert">{{ rowError }}</p>
       <p v-else-if="rowLoading">正在核对表格姓名和手机号…</p>
@@ -76,7 +81,7 @@
           </div>
         </div>
       </div>
-      <p v-if="verifyIdentity">签字时用飞书账号识别，或填写与这里一致的姓名和完整手机号。不展示全员名单。启用短信验证时还需输入验证码；未启用时仅核对信息，知道姓名和号码的人仍可能冒用。</p>
+      <p v-if="verifyIdentity">签字时用飞书账号识别，或输入预留手机号核对。启用短信验证时还需输入验证码。</p>
       <p v-else>打开签字链接即可签字，不需要手机号。</p>
     </section>
     <section class="card">
@@ -121,7 +126,7 @@
 import { computed } from 'vue'
 import type { SignMode, Signer, FieldConfig } from '@shared/types'
 const props = defineProps<{
-  formName: string; signMode: SignMode; verifyIdentity: boolean; signers: Signer[]
+  formName: string; signMode: SignMode; verifyIdentity: boolean; signers: Signer[]; batchConfirm: boolean
   statusField: string; signatureField: string; selectedRecordId: string
   qrCodeField: string; signLinkField: string
   autoCreateEntryFields: boolean
@@ -134,6 +139,7 @@ const emit = defineEmits<{
   (e: 'update:formName', v: string): void
   (e: 'update:signMode', v: SignMode): void
   (e: 'update:verifyIdentity', v: boolean): void
+  (e: 'update:batchConfirm', v: boolean): void
   (e: 'update:signers', v: Signer[]): void
   (e: 'update:statusField', v: string): void
   (e: 'update:signatureField', v: string): void
@@ -149,9 +155,9 @@ const emit = defineEmits<{
 }>()
 const modes = [
   { key: 'plain', title: '单人签字', desc: '打开即可签字' },
-  { key: 'single', title: '单人签字 · 本人信息核对', desc: '飞书识别或姓名、手机号核对后签字' },
+  { key: 'single', title: '单人签字 · 本人信息核对', desc: '飞书识别或手机号验证后签字' },
   { key: 'multi', title: '多人会签', desc: '每行一人，签完立即回写本行' },
-  { key: 'sequential', title: '逐级签字', desc: '每行一人，按顺序签字' },
+  { key: 'sequential', title: '逐级签字', desc: '按表格顺序签，支持整批确认' },
 ]
 const selectedMode = computed(() => props.signMode === 'single' && !props.verifyIdentity ? 'plain' : props.signMode)
 const entryFields = computed(() => props.availableFields.filter(f => ![props.statusField, props.signatureField, props.rowNameField, props.rowPhoneField].includes(f.name)))

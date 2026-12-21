@@ -78,6 +78,7 @@
         v-model:form-name="formName"
         v-model:sign-mode="signMode"
         v-model:verify-identity="verifyIdentity"
+        v-model:batch-confirm="batchConfirm"
         v-model:signers="signers"
         v-model:status-field="statusField"
         v-model:signature-field="signatureField"
@@ -229,6 +230,7 @@ const hideZero = ref(false)
 const formName = ref('')
 const signMode = ref<SignMode>('single')
 const verifyIdentity = ref(false)
+const batchConfirm = ref(true)
 const signers = ref<Signer[]>([{ id: 'draft-1', name: '', phone: '' }])
 const statusField = ref('签字状态')
 const signatureField = ref('签名图片')
@@ -254,12 +256,12 @@ watch(fields, list => {
   qrCodeField.value = ''
   signLinkField.value = ''
   rowNameField.value = (
-    list.find(f => /^(姓名|客户名称|名称)$/.test(f.name) && [1,3,11].includes(f.type))
+    list.find(f => /^(姓名|签字人员|签字人|客户名称|名称)$/.test(f.name) && [1,3,11].includes(f.type))
     || list.find(f => /^姓名[（(]/.test(f.name) && f.type === 11)
   )?.name || ''
-  rowPhoneField.value = list.find(f => /^(手机号码|手机号|联系电话|电话)$/.test(f.name) && [1,13].includes(f.type))?.name || ''
+  rowPhoneField.value = list.find(f => /^(手机号码|手机号|电话号码|联系电话|电话)$/.test(f.name) && [1,13].includes(f.type))?.name || ''
 })
-watch([signMode, rowNameField, rowPhoneField, currentTableId], () => { void loadRowSigners() })
+watch([signMode, rowNameField, rowPhoneField, currentTableId, batchConfirm], () => { void loadRowSigners() })
 
 async function loadRowSigners(): Promise<void> {
   const version = ++rowReadVersion
@@ -298,7 +300,7 @@ async function loadRowSigners(): Promise<void> {
       : [...new Set(await table.getRecordIdList())]
     if (!ids.length && signMode.value === 'sequential') throw new Error('所选表格视图没有可见记录，请检查筛选条件或切换顺序来源视图')
     if (!ids.length || ids.length > 1000) throw new Error('逐行签字支持1至1000条记录，请调整表格后重新读取')
-    const signers = await resolveSigners({ appToken: appToken.value, tableId: currentTableId.value, recordIds: ids, signMode: signMode.value, participantMode: 'rows', rowSignerFields: {nameField:rowNameField.value,phoneField:rowPhoneField.value} })
+    const signers = await resolveSigners({ appToken: appToken.value, tableId: currentTableId.value, recordIds: ids, signMode: signMode.value, batchConfirm: signMode.value === 'sequential' && batchConfirm.value, participantMode: 'rows', rowSignerFields: {nameField:rowNameField.value,phoneField:rowPhoneField.value} })
     if (version !== rowReadVersion) return
     rowSigners.value = signers
     selectedRowSignerIds.value = signers.map(s => s.id)
@@ -622,6 +624,7 @@ async function handleCreate(): Promise<void> {
       formName: formName.value.trim(),
       signMode: signMode.value,
       verifyIdentity: verifyIdentity.value,
+      batchConfirm: rows && signMode.value === 'sequential' && batchConfirm.value,
       identityMode: 'hybrid',
       signers: rows ? [] : signers.value.map(s => ({ id: s.id, name: s.name.trim(), ...(verifyIdentity.value ? { phone: s.phone } : {}) })),
       participantMode: rows ? 'rows' : 'manual',

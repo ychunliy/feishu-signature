@@ -76,6 +76,6 @@ export function retrySignEntries(sessionId: string, managementToken: string): Pr
   return request(`/api/sessions/${sessionId}/sign-entries/retry`, { method: 'POST', headers: { Authorization: `Bearer ${managementToken}` } })
 }
 
-export function resolveSigners(data: {appToken:string;tableId:string;recordIds:string[];signMode?:import('@shared/types').SignMode;signerFields?:import('@shared/types').SignerFieldPair[];participantMode?:'rows';rowSignerFields?:import('@shared/types').SignerFieldPair}): Promise<import('@shared/types').Signer[]> {
+export function resolveSigners(data: {appToken:string;tableId:string;recordIds:string[];signMode?:import('@shared/types').SignMode;batchConfirm?:boolean;signerFields?:import('@shared/types').SignerFieldPair[];participantMode?:'rows';rowSignerFields?:import('@shared/types').SignerFieldPair}): Promise<import('@shared/types').Signer[]> {
   return request('/api/sessions/participants', {method:'POST',body:JSON.stringify(data)})
 }

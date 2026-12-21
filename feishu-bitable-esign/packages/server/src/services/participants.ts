@@ -50,7 +50,7 @@ export function resolveManualParticipants(input: unknown, single: boolean, verif
 }
 
 /** 每行独立签字，由服务器核实身份及记录归属。 */
-export async function resolveRowParticipants(appToken: string, tableId: string, recordIds: string[], pair: SignerFieldPair, preserveRowOrder = false): Promise<Signer[]> {
+export async function resolveRowParticipants(appToken: string, tableId: string, recordIds: string[], pair: SignerFieldPair, preserveRowOrder = false, skipEmpty = false): Promise<Signer[]> {
   if (!appToken || !tableId || !Array.isArray(recordIds) || !recordIds.length || recordIds.length > 1000 || recordIds.some(id => typeof id !== 'string' || !id)) throw new Error('逐行会签支持1至1000条记录');
   if (!pair || typeof pair.nameField !== 'string' || typeof pair.phoneField !== 'string' || pair.nameField === pair.phoneField) throw new Error('请选择独立的姓名列和手机号列');
   const token = await getTenantAccessToken();
@@ -65,13 +65,15 @@ export async function resolveRowParticipants(appToken: string, tableId: string, 
       const data = await getRecord(token, appToken, tableId, recordId);
       const name = nameCell(data[pair.nameField], nameField.type, `第${offset + index + 1}行「${pair.nameField}」`);
       const phone = normalizePhone(cellText(data[pair.phoneField]));
+      if (skipEmpty && !name && !phone) return null;
       if (!name || name.length > 100 || !/^1\d{10}$/.test(phone)) throw new Error(`第${offset + index + 1}行请填写姓名和完整11位手机号，修正后重新读取`);
       const id = 'row_' + createHmac('sha256', participantKey).update(JSON.stringify([appToken, tableId, recordId, name, phone])).digest('hex').slice(0, 24);
       return { id, name, phone, recordId };
     }));
-    signers.push(...batch);
+    signers.push(...batch.filter((s): s is NonNullable<typeof s> => s !== null));
   }
   // Promise.all preserves the supplied view order, even when reads finish out of order.
+  if (!signers.length) throw new Error('请至少在一行填写签字人员和完整11位手机号');
   return preserveRowOrder ? signers : sortSigners(signers);
 }
 

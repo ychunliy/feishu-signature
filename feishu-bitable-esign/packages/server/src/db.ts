@@ -81,6 +81,7 @@ addColumnIfNotExists('sessions', 'phone_field', 'TEXT');
 addColumnIfNotExists('sessions', 'status_field', 'TEXT');
 addColumnIfNotExists('sessions', 'signature_field', 'TEXT');
 addColumnIfNotExists('sessions', 'identity_mode', "TEXT NOT NULL DEFAULT 'legacy'");
+addColumnIfNotExists('sessions', 'content_record_ids', 'TEXT');
 
 // 迁移 sign_records 表
 addColumnIfNotExists('sign_records', 'signer_id', 'TEXT');
@@ -89,6 +90,7 @@ addColumnIfNotExists('sign_records', 'signer_id', 'TEXT');
 
 /** sessions 表行类型 */
 export interface SessionRow {
+  content_record_ids: string | null;
   identity_mode: 'hybrid' | 'legacy';
   id: string;
   app_token: string;

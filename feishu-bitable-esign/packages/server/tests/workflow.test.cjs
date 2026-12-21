@@ -709,7 +709,7 @@ test('checked row signers alone determine assignment, sequential order and whole
   }
 });
 
-test('hybrid scanner hides the directory, matches name and phone, and isolates every API and attachment', async () => {
+test('hybrid scanner hides the directory, matches phone with optional legacy name, and isolates every API and attachment', async () => {
   writtenRecords.set('private-z', { 姓名: '张客户', 手机号码: '13900000001', 签名图片: [] });
   writtenRecords.set('private-l', { 姓名: '李客户', 手机号码: '13900000002', 签名图片: [] });
   const config = { ...rowsConfig(['private-z','private-l']) };
@@ -729,7 +729,7 @@ test('hybrid scanner hides the directory, matches name and phone, and isolates e
   const z = signed.find(s=>s.name==='张客户'), l = signed.find(s=>s.name==='李客户');
   assert.notEqual((await api(`/api/sessions/${id}/status`)).code, 0);
   assert.notEqual((await api(`/api/sessions/${id}/verify-phone`, {signerId:l.id,phone:l.phone})).code, 0);
-  for (const body of [{name:'李客户',phone:'13900000001'},{name:'李客户',phone:'0002'},{phone:'13900000002'},{name:'未知',phone:'13900000002'}]) {
+  for (const body of [{name:'李客户',phone:'13900000001'},{name:'李客户',phone:'0002'},{phone:'13900000009'},{name:'未知',phone:'13900000002'}]) {
     const result = await api(`/api/sessions/${id}/verify-identity`,body);
     assert.notEqual(result.code,0);
     assert.ok(!JSON.stringify(result).includes('张客户'));
@@ -1189,7 +1189,7 @@ test('SMS: account credentials fail closed and no network request happens before
     assert.equal(smsMessages.length,0);
     assert.notEqual((await api(smsPath(id,'verify-identity'),identity)).code,0);
     assert.notEqual((await api(smsPath(id,'verify-phone'),{...identity,signerId:'anything'})).code,0);
-    assert.notEqual((await api('/api/sessions',{...manual('single',false),identityMode:'hybrid'})).code,0);
+    assert.equal((await api('/api/sessions',{...manual('single',false),identityMode:'hybrid'})).code,0);
   }finally{process.env.SMS_VERIFICATION_ENABLED='false';}
 });
 
@@ -1268,7 +1268,7 @@ test('SMS: phone cooldown and global/phone/IP daily quotas persist across sessio
   }finally{process.env.SMS_VERIFICATION_ENABLED='false';}
 });
 
-test('SMS: old phone-only tokens are revoked, legacy verification requires SMS, plain sessions fail closed',async()=>{
+test('SMS: old phone-only tokens are revoked, legacy verification requires SMS, plain sessions remain usable',async()=>{
   enableTestSms();
   try{
     const {id,signers}=await smsSession('single',true);
@@ -1282,13 +1282,99 @@ test('SMS: old phone-only tokens are revoked, legacy verification requires SMS, 
     process.env.SMS_VERIFICATION_ENABLED='true';
     assert.notEqual((await api(smsPath(id,'my-records')+'?signerId='+signers[0].id,undefined,oldToken)).code,0);
     assert.notEqual((await api(smsPath(hybrid.id,'me'),undefined,oldHybrid)).code,0);
-    assert.notEqual((await api('/api/sessions/'+plain.data.sessionId)).code,0);
-    assert.notEqual((await api(smsPath(plain.data.sessionId,'verify-phone'),{})).code,0);
+    assert.equal((await api('/api/sessions/'+plain.data.sessionId)).code,0);
+    assert.equal((await api(smsPath(plain.data.sessionId,'verify-phone'),{})).code,0);
     assert.notEqual((await api(smsPath(id,'verify-phone'),{signerId:signers[0].id,phone:identity.phone})).code,0);
     const sent=await api(smsPath(id,'send-code'),{signerId:signers[0].id,phone:identity.phone});assert.equal(sent.code,0);
     const verified=await api(smsPath(id,'verify-phone'),{signerId:signers[0].id,phone:identity.phone,code:smsMessages.at(-1).code});assert.equal(verified.code,0,verified.message);
     assert.equal((await api(smsPath(id,'my-records')+'?signerId='+signers[0].id,undefined,verified.data.authToken)).code,0);
   }finally{process.env.SMS_VERIFICATION_ENABLED='false';}
+});
+
+test('plain single signs and writes back without SMS while verified sessions still require it', async () => {
+  enableTestSms();
+  try {
+    const config = { ...manual('single', false), identityMode: 'hybrid', recordIds: ['plain-sms-exempt'] };
+    const created = await api('/api/sessions', config);
+    assert.equal(created.code, 0, created.message);
+    const sid = created.data.sessionId;
+    const info = await api('/api/sessions/' + sid);
+    assert.equal(info.data.verifyIdentity, false);
+    assert.equal(info.data.smsRequired, false);
+    const detail = await api(`/api/sessions/${sid}/records/plain-sms-exempt`);
+    assert.equal(detail.code, 0, detail.message);
+    const signed = await api(`/api/sign/${sid}/sign`, { ...sign(), recordId: 'plain-sms-exempt' });
+    assert.equal(signed.code, 0, signed.message);
+    assert.equal(signed.data.writebackSuccess, true);
+    assert.equal(writtenRecords.get('plain-sms-exempt').签字状态, '已签');
+    assert.equal(smsMessages.length, 0);
+  } finally { process.env.SMS_VERIFICATION_ENABLED = 'false'; }
+});
+
+test('batch sequential: shared business rows, blank identities, phone-only SMS, scoped writeback and ordering', async () => {
+  enableTestSms();
+  try {
+    const ids = ['batch-content-1', 'batch-content-2', 'batch-person-1', 'batch-person-2'];
+    writtenRecords.set(ids[0], { 姓名: '', 手机号码: '', 用途: '货款' });
+    writtenRecords.set(ids[1], { 用途: '报销' });
+    writtenRecords.set(ids[2], { 姓名: '张客户', 手机号码: '13900000001' });
+    writtenRecords.set(ids[3], { 姓名: '李客户', 手机号码: '13900000002' });
+    const config = { ...rowsConfig(ids), identityMode: 'hybrid', signMode: 'sequential', batchConfirm: true,
+      fields: [{ id: 'purpose', name: '用途', type: 1, selected: true, order: 0 },
+        { id: 'phone', name: '手机号码', type: 1, selected: true, order: 1 }],
+      writebackConfig: { statusField: '签字状态', signatureField: '签名图片', autoCreateEntryFields: true } };
+    const roster = await api('/api/sessions/participants', config);
+    assert.equal(roster.code, 0, roster.message);
+    assert.deepEqual(roster.data.map(s => s.name), ['张客户', '李客户']);
+    const created = await api('/api/sessions', config);
+    assert.equal(created.code, 0, created.message);
+    const sid = created.data.sessionId;
+    assert.equal(created.data.entryWriteback.totalRecords, 2);
+    assert.ok(!writtenRecords.get(ids[0]).在线签字);
+    const stored = db.prepare('SELECT * FROM sessions WHERE id=?').get(sid);
+    assert.deepEqual(JSON.parse(stored.content_record_ids), ids.slice(0, 2));
+    const signers = JSON.parse(stored.signers);
+    assert.equal((await api(`/api/sessions/${sid}`)).data.signers.length, 0);
+    const tokens = [];
+    for (let i = 0; i < 2; i++) {
+      const identity = { phone: signers[i].phone };
+      assert.equal((await api(`/api/sessions/${sid}/send-code`, identity)).code, 0);
+      assert.notEqual((await api(`/api/sessions/${sid}/verify-identity`, identity)).code, 0);
+      const auth = await api(`/api/sessions/${sid}/verify-identity`, { ...identity, code: smsMessages.at(-1).code });
+      assert.equal(auth.code, 0, auth.message);
+      tokens.push(auth.data.authToken);
+      const mine = await api(`/api/sessions/${sid}/me`, undefined, tokens[i]);
+      assert.deepEqual(mine.data.records.map(r => r.recordId), [ids[i + 2]]);
+      const detail = await api(`/api/sessions/${sid}/records/${ids[i + 2]}?signerId=${signers[i].id}`, undefined, tokens[i]);
+      assert.equal(detail.code, 0, detail.message);
+      assert.deepEqual(detail.data.batchRecords.map(r => r.recordData.purpose), ['货款', '报销']);
+      assert.equal(detail.data.fields.some(f => f.id === 'phone'), false);
+      assert.equal(detail.data.canSign, i === 0);
+      const progress = await api(`/api/sessions/${sid}/records/${ids[i + 2]}?signerId=${signers[i].id}&progressOnly=1`, undefined, tokens[i]);
+      assert.equal(progress.code, 0);
+      assert.equal(progress.data.batchRecords, undefined, 'polling does not reread the whole batch');
+      assert.notEqual((await api(`/api/sessions/${sid}/records/${ids[3-i]}?signerId=${signers[1-i].id}`, undefined, tokens[i])).code, 0);
+    }
+    const submit = i => api(`/api/sign/${sid}/sign`, { ...sign(signers[i].id), recordId: ids[i+2] }, tokens[i]);
+    assert.notEqual((await submit(1)).code, 0);
+    assert.equal((await submit(0)).data.writebackSuccess, true);
+    assert.equal(writtenRecords.get(ids[2]).签字状态, '已签');
+    assert.ok(!writtenRecords.get(ids[3]).签字状态);
+    assert.notEqual((await api(`/api/sign/${sid}/sign`, { ...sign(signers[0].id), recordId: ids[0] }, tokens[0])).code, 0);
+    assert.equal((await submit(1)).data.writebackSuccess, true);
+    assert.equal(writtenRecords.get(ids[3]).签字状态, '已签');
+    for (const id of ids.slice(0, 2)) { assert.ok(!writtenRecords.get(id).签名图片); assert.ok(!writtenRecords.get(id).签字状态); }
+    const status = await api(`/api/sessions/${sid}/status`, undefined, created.data.managementToken);
+    assert.equal(status.data.signedCount, 2);
+    assert.equal((await api('/api/sessions/participants', { ...config, batchConfirm: false })).code, 1);
+    writtenRecords.set(ids[0], { 姓名: '缺少手机号' });
+    assert.notEqual((await api('/api/sessions/participants', config)).code, 0);
+    writtenRecords.set(ids[0], { 手机号码: '13900000003' });
+    assert.notEqual((await api('/api/sessions/participants', config)).code, 0);
+    writtenRecords.set(ids[0], {}); writtenRecords.set(ids[2], {}); writtenRecords.set(ids[3], {});
+    assert.notEqual((await api('/api/sessions/participants', config)).code, 0);
+    assert.notEqual((await api('/api/sessions', { ...config, signMode: 'multi' })).code, 0);
+  } finally { process.env.SMS_VERIFICATION_ENABLED = 'false'; }
 });
 
 test('SMS: shared sequential entrance still enforces previous signer after SMS verification',async()=>{

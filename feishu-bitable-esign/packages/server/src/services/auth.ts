@@ -29,7 +29,6 @@ export function authorizeSigner(session: SessionRow, signer: Signer, phone: unkn
 
 export function requireSigner(req: Request, session: SessionRow, signerId?: string): void {
   if (!session.verify_identity) {
-    if (process.env.SMS_VERIFICATION_ENABLED === 'true') throw new Error('此确认单未预留手机号，请联系制表人重新生成');
     return;
   }
   if (session.identity_mode === 'hybrid') {
@@ -60,12 +59,13 @@ export function issueIdentityToken(session: SessionRow, signerIds: string[], met
 export function matchIdentity(session: SessionRow, phone: unknown, name?: unknown): Signer[] {
   const entered = typeof phone === 'string' ? normalizePhone(phone) : '';
   const enteredName = typeof name === 'string' ? name.trim() : '';
-  if (!/^1\d{10}$/.test(entered) || (name !== undefined && (!enteredName || enteredName.length > 100))) throw new Error('请输入本人姓名和完整11位手机号');
+  if (!/^1\d{10}$/.test(entered)) throw new Error('请输入完整11位手机号');
+  if (name !== undefined && (!enteredName || enteredName.length > 100)) throw new Error('请输入有效的本人姓名');
   const signers = JSON.parse(session.signers) as Signer[];
   const matches = signers.filter(s => s.phone && normalizePhone(s.phone) === entered && (name === undefined || s.name.trim() === enteredName));
   if (!matches.length) throw new Error('未匹配到本人签字记录，请核对预留信息或联系制表人');
   // One phone must not automatically unlock multiple differently named people.
-  if (name === undefined && new Set(matches.map(s => s.name.trim())).size > 1) throw new Error('此手机号对应多个姓名，请改用姓名和手机号核对');
+  if (name === undefined && new Set(matches.map(s => s.name.trim())).size > 1) throw new Error('此手机号对应多个姓名，请联系制表人核对预留手机号');
   return matches;
 }
 

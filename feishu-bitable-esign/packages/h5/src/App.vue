@@ -43,8 +43,6 @@
             <button class="verify-btn" style="width:100%" :disabled="verifying || sendingSms" @click="startFeishuLogin">使用飞书账号识别本人</button>
             <p class="verify-desc">企业内部人员可使用飞书账号匹配预留手机号。</p>
           </template>
-          <label class="verify-desc" for="identity-name">本人姓名</label>
-          <input id="identity-name" v-model="nameInput" class="text-input" maxlength="100" aria-label="本人姓名" placeholder="请输入表格预留的本人姓名" autocomplete="name" :disabled="verifying || sendingSms" />
           <label class="verify-desc" for="identity-phone">完整手机号</label>
           <input id="identity-phone" v-model="phoneInput" class="text-input" type="tel" maxlength="24" aria-label="完整手机号" placeholder="请输入表格预留的完整11位手机号" autocomplete="tel" :disabled="verifying || sendingSms" @keyup.enter="handleIdentityVerify" />
           <div v-if="sessionInfo.smsRequired" class="sms-controls">
@@ -55,13 +53,13 @@
             </div>
             <p class="verify-desc">验证码5分钟内有效。验证后仅显示本人的签字记录。</p>
           </div>
-          <p v-else class="verify-desc">外部人员填写姓名和手机号即可核对，不发送短信，不收取短信费。核对后仅显示匹配到的本人记录。</p>
+          <p v-else class="verify-desc">填写预留手机号核对后查看匹配到的本人记录。</p>
           <p v-if="sessionInfo.signMode === 'sequential'" class="verify-desc">按表格从上到下依次签字。未轮到您时可查看本人内容，轮到后自动开放签名。</p>
           <button class="verify-btn" style="margin-top:16px;width:100%" :disabled="!isIdentityInputValid || !isSmsInputValid || verifying || sendingSms" @click="handleIdentityVerify">{{ verifying ? '核对中…' : '核对并查看本人记录' }}</button>
         </div>
         <div v-else class="card verify-card">
           <h2 class="verify-title">核对签字人手机号</h2>
-          <p class="verify-desc">请选择本人姓名，输入制表人预留的完整11位手机号，核对一致后继续签字。</p>
+          <p class="verify-desc">输入制表人预留的完整11位手机号，核对一致后继续签字。</p>
           <p v-if="sessionInfo?.signMode === 'sequential'" class="verify-desc">按本确认单的名单顺序依次签字，前一位签完才能继续。</p>
           <select v-model="selectedSignerId" class="text-input" aria-label="选择签字人" :disabled="verifying || sendingSms" @change="resetVerification">
             <option value="">请选择签字人</option>
@@ -164,7 +162,17 @@
         </div>
 
         <!-- 数据列表 -->
-        <div class="card data-card">
+        <template v-if="sessionData.batchRecords">
+          <p class="verify-desc">请确认以下 {{ sessionData.batchRecords.length }} 条业务数据，确认后签字一次，结果保存至您所在的签字行。</p>
+          <div v-for="(record, recordIndex) in sessionData.batchRecords" :key="record.recordId" class="card data-card">
+            <h2 class="card-title">业务记录 {{ recordIndex + 1 }}</h2>
+            <div v-for="field in sessionData.fields.filter(f => f.selected).sort((a,b) => a.order - b.order)" :key="field.id" class="data-item">
+              <span class="data-label">{{ field.name }}</span>
+              <span class="data-value">{{ formatValue(record.recordData[field.id]) }}</span>
+            </div>
+          </div>
+        </template>
+        <div v-else class="card data-card">
           <div
             v-for="(field, index) in displayFields"
             :key="index"
@@ -429,7 +437,6 @@ function showToast(msg: string): void {
 
 // ========== 身份验证 ==========
 const phoneInput = ref('')
-const nameInput = ref('')
 const loginHint = ref('')
 const smsCode = ref('')
 const sendingSms = ref(false)
@@ -444,7 +451,7 @@ async function handleSendSms(): Promise<void> {
   sendingSms.value = true
   try {
     const result = await sendSmsCode(sessionId.value, { phone: normalizedPhone.value,
-      ...(sessionInfo.value?.identityMode === 'hybrid' ? {name:nameInput.value.trim()} : {signerId:selectedSignerId.value}) })
+      ...(sessionInfo.value?.identityMode === 'hybrid' ? {} : {signerId:selectedSignerId.value}) })
     smsCode.value = ''
     smsDeadline = Date.now() + result.retryAfter * 1000
     smsCountdown.value = result.retryAfter
@@ -458,7 +465,7 @@ async function handleSendSms(): Promise<void> {
   finally { sendingSms.value = false }
 }
 const selectedSignerId = ref('')
-watch([nameInput, phoneInput, selectedSignerId], () => { smsCode.value = '' })
+watch([phoneInput, selectedSignerId], () => { smsCode.value = '' })
 const verifying = ref(false)
 const verifiedSigner = ref<VerifiedSigner | null>(null)
 const sessionInfo = ref<SessionInfo | null>(null)
@@ -466,7 +473,7 @@ const submitMessage = ref('')
 const writebackFailed = ref(false)
 const isPhoneInputValid = computed(() => !!selectedSignerId.value && /^1\d{10}$/.test(phoneInput.value))
 const normalizedPhone = computed(() => phoneInput.value.replace(/[\s()-]/g, '').replace(/^\+?86(?=1\d{10}$)/, ''))
-const isIdentityInputValid = computed(() => !!nameInput.value.trim() && /^1\d{10}$/.test(normalizedPhone.value))
+const isIdentityInputValid = computed(() => /^1\d{10}$/.test(normalizedPhone.value))
 function saveAuth(value: string): void {
   setAuthToken(value)
   try {
@@ -497,9 +504,9 @@ async function handleIdentityVerify(): Promise<void> {
   if (!isIdentityInputValid.value || !isSmsInputValid.value || verifying.value || sendingSms.value) return
   verifying.value = true
   try {
-    const result = await verifyIdentity(sessionId.value, nameInput.value.trim(), normalizedPhone.value, smsCode.value)
+    const result = await verifyIdentity(sessionId.value, normalizedPhone.value, smsCode.value)
     saveAuth(result.authToken)
-    nameInput.value = ''; phoneInput.value = ''
+    phoneInput.value = ''
     await enterOwnRecords()
   } catch(e) { showToast(e instanceof Error ? e.message : '核对失败') }
   finally { verifying.value = false }
@@ -516,7 +523,6 @@ function showCompletion(info: SessionInfo): boolean {
 function resetVerification(): void {
   phoneInput.value = ''
   saveAuth('')
-  nameInput.value = ''
   verifiedSigner.value = null
   currentSignerId.value = ''
   sessionData.value = null
@@ -613,9 +619,9 @@ async function updateLiveProgress(): Promise<void> {
     if (pageState.value === 'form' && sessionData.value && currentSignerId.value && info.signMode !== 'single') {
       const recordId = currentRecordId.value
       const signerId = currentSignerId.value
-      const latest = await getSessionData(sessionId.value, recordId, signerId)
+      const latest = await getSessionData(sessionId.value, recordId, signerId, true)
       if (pageState.value === 'form' && currentRecordId.value === recordId && currentSignerId.value === signerId) {
-        sessionData.value = latest
+        sessionData.value = { ...latest, batchRecords: sessionData.value?.batchRecords }
         signatureUrl.value = (latest as SessionDetail & { signatureUrl?: string }).signatureUrl || ''
       }
     }
