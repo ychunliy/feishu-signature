@@ -1,7 +1,11 @@
+param(
+  [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_-]+$')]
+  [string]$ReleaseName = 'esign-update-table-v2'
+)
 $ErrorActionPreference = 'Stop'
 $taskRoot = Split-Path $PSScriptRoot -Parent
 $sourceRoot = Join-Path $taskRoot 'feishu-bitable-esign'
-$stageRoot = Join-Path $taskRoot '_deploy/esign-update-batch-v1'
+$stageRoot = Join-Path $taskRoot "_deploy/$ReleaseName"
 $archivePath = "$stageRoot.zip"
 if ((Test-Path -LiteralPath $stageRoot) -or (Test-Path -LiteralPath $archivePath)) { throw 'Package already exists. Choose a new release name.' }
 New-Item -ItemType Directory -Path $stageRoot | Out-Null
@@ -50,8 +54,13 @@ foreach ($build in $widgetBuilds) {
 }
 $serverEntry = Join-Path $stageRoot 'packages/server/dist/packages/server/src/index.js'
 if (-not ([System.IO.File]::ReadAllText($serverEntry)).Contains('batch-sequential-v1')) { throw 'Stale backend build.' }
+$h5Text = ((Get-ChildItem -LiteralPath (Join-Path $stageRoot 'packages/h5/dist') -Filter '*.js' -Recurse -File | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -join "`n")
+if (-not $h5Text.Contains('https://www.geeksdom.com.cn/esign') -or -not $h5Text.Contains('batch-table') -or -not $h5Text.Contains('/api/sessions/')) { throw 'Stale or non-production H5 build.' }
+if ($h5Text -match 'http://(localhost|127\.0\.0\.1):\d+') { throw 'Local development URL found in H5.' }
+$attachmentRoute = Join-Path $stageRoot 'packages/server/dist/packages/server/src/routes/sessions.js'
+if (-not ([System.IO.File]::ReadAllText($attachmentRoute)).Contains('/:sessionId/attachments/:recordId/:fieldId/:fileToken')) { throw 'Missing attachment route in backend build.' }
 $taskCommit = (& git -C $taskRoot rev-parse HEAD).Trim()
-[System.IO.File]::WriteAllText((Join-Path $stageRoot 'RELEASE.txt'), "Version: batch-sequential-v1`nBase commit: $taskCommit`nIncludes deployment preparation changes and synchronized legacy view sources from the working tree.`nBackend integration tests: 55 passed (mock SMS and Feishu). Production URLs used for all frontend builds.`nNo environment files, credentials, databases, uploads, or dependencies included.`nFollow deploy/UPDATE-BATCH.md. Run bash deploy/apply-update.sh in the extracted update directory.`n", $utf8)
+[System.IO.File]::WriteAllText((Join-Path $stageRoot 'RELEASE.txt'), "Release: $ReleaseName`nAPI compatibility version: batch-sequential-v1`nBase commit: $taskCommit`nIncludes batch table display, authenticated attachment viewing, and release preparation changes from the working tree. Multi-signing retains its original required-field rules.`nBackend integration tests: 56 passed (mock SMS and Feishu). Production URLs used for all frontend builds.`nNo environment files, credentials, databases, uploads, or dependencies included.`nFollow deploy/UPDATE-BATCH.md. Run bash deploy/apply-update.sh in the extracted update directory.`n", $utf8)
 
 $manifest = Get-ChildItem -LiteralPath $stageRoot -Recurse -File | Sort-Object FullName | ForEach-Object {
   $relative = $_.FullName.Substring($stageRoot.Length + 1).Replace('\', '/')

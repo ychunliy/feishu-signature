@@ -36,6 +36,8 @@ async function main() {
     if (!script) throw new Error('公网 H5 页面缺少脚本');
     const asset = await fetch(new URL(script[1], publicUrl + '/h5/'), { signal: AbortSignal.timeout(15000) });
     if (!asset.ok || !/javascript/.test(asset.headers.get('content-type') || '')) throw new Error('公网 H5 脚本无法加载');
+    const localH5Script = fs.readFileSync(h5, 'utf8').match(/<script[^>]+src="([^"]+)"/);
+    if (!localH5Script || script[1] !== localH5Script[1] || !Buffer.from(await asset.arrayBuffer()).equals(fs.readFileSync(path.resolve(path.dirname(h5), localH5Script[1])))) throw new Error('公网 H5 脚本与本次更新包不一致，请检查部署目录或缓存');
     const widgetPage = await fetch(publicUrl + '/widget/', { signal: AbortSignal.timeout(15000) });
     if (!widgetPage.ok) throw new Error('公网插件页面无法访问');
     const widgetHtml = await widgetPage.text();
@@ -43,7 +45,10 @@ async function main() {
     if (!widgetScript) throw new Error('公网插件页面缺少脚本');
     const widgetAsset = await fetch(new URL(widgetScript[1], publicUrl + '/widget/'), { signal: AbortSignal.timeout(15000) });
     if (!widgetAsset.ok || !/javascript/.test(widgetAsset.headers.get('content-type') || '')) throw new Error('公网插件脚本无法加载');
-    console.log('公网版本、H5、插件页面和脚本检查通过（未发送短信或写入表格）');
+    const widgetIndex = path.resolve(__dirname, '../packages/widget/dist/index.html');
+    const localWidgetScript = fs.readFileSync(widgetIndex, 'utf8').match(/<script[^>]+src="([^"]+)"/);
+    if (!localWidgetScript || widgetScript[1] !== localWidgetScript[1] || !Buffer.from(await widgetAsset.arrayBuffer()).equals(fs.readFileSync(path.resolve(path.dirname(widgetIndex), localWidgetScript[1])))) throw new Error('公网插件脚本与本次更新包不一致，请检查部署目录或缓存');
+    console.log('公网版本、H5、插件页面及本次构建内容检查通过（未发送短信或写入表格）');
     // Historical test tables may be deleted or no longer authorized. Only read
     // business tables when the operator explicitly asks for a table check.
     if (!args.has('--table')) return;
