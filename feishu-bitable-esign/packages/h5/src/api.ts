@@ -53,6 +53,14 @@ export function getSessionInfo(sessionId: string): Promise<SessionInfo> {
 
 let authToken = ''
 export function setAuthToken(value: string): void { authToken = value }
+export async function getAttachment(sessionId: string, recordId: string, fieldId: string, fileToken: string, signerId: string, signal?: AbortSignal): Promise<Blob> {
+  const parts = [sessionId, 'attachments', recordId, fieldId, fileToken].map(encodeURIComponent)
+  const res = await fetch(`${BASE_URL}/api/sessions/${parts.join('/')}?signerId=${encodeURIComponent(signerId)}`, {
+    headers: authToken ? { Authorization: `Bearer ${authToken}` } : {}, signal,
+  })
+  if (!res.ok) throw new Error('附件暂时无法加载')
+  return res.blob()
+}
 export function verifyPhone(sessionId: string, signerId: string, phone: string, code?: string): Promise<VerifyPhoneResponse> {
   return request(`/api/sessions/${sessionId}/verify-phone`, {method:'POST',body:JSON.stringify({signerId,phone,code})})
 }

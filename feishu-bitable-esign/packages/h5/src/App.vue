@@ -164,13 +164,33 @@
         <!-- 数据列表 -->
         <template v-if="sessionData.batchRecords">
           <p class="verify-desc">请确认以下 {{ sessionData.batchRecords.length }} 条业务数据，确认后签字一次，结果保存至您所在的签字行。</p>
-          <div v-for="(record, recordIndex) in sessionData.batchRecords" :key="record.recordId" class="card data-card">
-            <h2 class="card-title">业务记录 {{ recordIndex + 1 }}</h2>
-            <div v-for="field in sessionData.fields.filter(f => f.selected).sort((a,b) => a.order - b.order)" :key="field.id" class="data-item">
-              <span class="data-label">{{ field.name }}</span>
-              <span class="data-value">{{ formatValue(record.recordData[field.id]) }}</span>
+          <section class="card batch-data-card" aria-labelledby="batch-table-title">
+            <div class="batch-table-heading">
+              <h2 id="batch-table-title" class="card-title">业务数据明细</h2>
+              <span class="batch-record-count">共 {{ sessionData.batchRecords.length }} 条</span>
             </div>
-          </div>
+            <p id="batch-table-hint" class="batch-table-hint">左右滑动查看所有字段，上下滑动查看全部记录；表头和行号固定显示。</p>
+            <div class="batch-table-scroll" role="region" aria-labelledby="batch-table-title" aria-describedby="batch-table-hint" tabindex="0">
+              <table class="batch-table">
+                <caption class="visually-hidden">待确认的业务数据，按表格行顺序排列</caption>
+                <thead>
+                  <tr>
+                    <th scope="col" class="batch-row-number">行号</th>
+                    <th v-for="field in selectedFields" :key="field.id" scope="col">{{ field.name }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="(record, recordIndex) in sessionData.batchRecords" :key="record.recordId">
+                    <th scope="row" class="batch-row-number">{{ recordIndex + 1 }}</th>
+                    <td v-for="field in selectedFields" :key="field.id">
+                      <FieldValue :field="field" :value="record.recordData[field.id]" :session-id="sessionId" :record-id="record.recordId" :signer-id="currentSignerId" />
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+              <p v-if="!sessionData.batchRecords.length" class="batch-table-empty">暂无业务数据</p>
+            </div>
+          </section>
         </template>
         <div v-else class="card data-card">
           <div
@@ -353,6 +373,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import SignaturePad from './components/SignaturePad.vue'
+import FieldValue from './components/FieldValue.vue'
 import { sendSmsCode, verifyPhone, verifyIdentity, getMe, feishuLoginUrl, exchangeFeishuLogin, getSessionData, getSessionInfo, submitSignature, setAuthToken, getMyRecords } from './api'
 import type { SessionDetail, SessionInfo, VerifiedSigner } from '@shared/types'
 
@@ -729,13 +750,14 @@ function handleBackToForm(): void {
 }
 
 // ========== 数据展示 ==========
+const selectedFields = computed(() => (sessionData.value?.fields || [])
+  .filter((f) => f.selected)
+  .sort((a, b) => a.order - b.order))
+
 const displayFields = computed(() => {
   if (!sessionData.value) return []
   const data = sessionData.value
-  return data.fields
-    .filter((f) => f.selected)
-    .sort((a, b) => a.order - b.order)
-    .map((f) => ({
+  return selectedFields.value.map((f) => ({
       label: f.name,
       value: formatValue(data.recordData[f.id]),
     }))
@@ -1428,6 +1450,23 @@ onBeforeUnmount(() => {
 }
 
 /* ========== 数据列表 ========== */
+.batch-data-card { padding: 0; overflow: hidden; }
+.batch-table-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 16px 6px; }
+.batch-table-heading .card-title { margin-bottom: 0; }
+.batch-record-count { flex-shrink: 0; color: #646a73; font-size: 12px; }
+.batch-table-hint { padding: 0 16px 12px; color: #646a73; font-size: 12px; }
+.batch-table-scroll { width: 100%; max-height: min(60vh, 520px); overflow: auto; -webkit-overflow-scrolling: touch; border-top: 1px solid #e5e6eb; }
+.batch-table-scroll:focus-visible { outline: 2px solid #3370ff; outline-offset: -2px; }
+.batch-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; line-height: 1.6; }
+.batch-table th, .batch-table td { min-width: 136px; max-width: 240px; padding: 10px 12px; text-align: left; vertical-align: top; white-space: pre-wrap; overflow-wrap: anywhere; border-right: 1px solid #e5e6eb; border-bottom: 1px solid #e5e6eb; }
+.batch-table thead th { position: sticky; top: 0; z-index: 2; background: #edf2ff; color: #394b75; font-weight: 600; }
+.batch-table tbody td { background: #fff; }
+.batch-table tbody tr:nth-child(even) td { background: #f7f9fc; }
+.batch-table .batch-row-number { position: sticky; left: 0; z-index: 1; min-width: 48px; width: 48px; max-width: 48px; padding: 10px 8px; text-align: center; white-space: nowrap; background: #f2f4f8; color: #646a73; box-shadow: 2px 0 3px rgba(31, 35, 41, 0.05); }
+.batch-table thead .batch-row-number { z-index: 3; background: #edf2ff; color: #394b75; }
+.batch-table-empty { padding: 24px 16px; text-align: center; color: #646a73; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+
 .data-item {
   display: flex;
   justify-content: space-between;

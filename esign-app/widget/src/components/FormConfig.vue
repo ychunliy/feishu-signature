@@ -28,7 +28,7 @@
         <input type="checkbox" aria-label="整批数据确认" :checked="batchConfirm" @change="emit('update:batchConfirm', ($event.target as HTMLInputElement).checked)" />
         <span>整批数据确认</span>
       </label>
-      <p v-if="signMode === 'sequential' && batchConfirm">签字人员和手机号均为空的行作为业务内容；填写两项的行作为签字人。签字人按行顺序确认同一批业务内容，各签一次，签名和状态回写到各自所在行。只填一项时需补全。取消勾选可恢复每人只签自己一行。</p>
+      <p v-if="signMode === 'sequential' && batchConfirm">姓名、手机号不要求每行填写；两项都填写且手机号有效的行读入签字名单，缺少任一项的行保留为业务内容，不影响创建。签字人按行顺序确认同一批业务内容，各签一次，签名和状态回写到各自所在行。至少需要一位签字人；已填写的手机号需为完整11位。取消勾选可恢复每人只签自己一行。</p>
       <label v-if="signMode === 'sequential'">顺序来源视图
         <select :value="rowOrderViewId" aria-label="顺序来源视图" :disabled="rowLoading" @change="emit('update:rowOrderViewId', ($event.target as HTMLSelectElement).value)">
           <option value="">请选择表格视图</option>

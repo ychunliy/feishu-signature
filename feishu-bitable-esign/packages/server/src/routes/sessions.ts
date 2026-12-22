@@ -33,7 +33,7 @@ import { resolveParticipants, resolveTableParticipants, resolveManualParticipant
 import { maskPhone, pendingPredecessor } from '../services/workflow';
 import type { SignMode } from '../../../../shared/types';
 import { generateQRCode } from '../services/qrcode';
-import { getRecord, RecordReadError } from '../services/bitable';
+import { getRecord, downloadRecordAttachment, RecordReadError } from '../services/bitable';
 import { getTenantAccessToken } from '../services/feishu-token';
 import { PUBLIC_URL as BASE_URL } from '../services/public-url';
 import type {
@@ -392,6 +392,38 @@ router.get('/:sessionId/my-records', (req, res) => {
  *
  * 返回 SessionDetail, 额外包含 signatureUrl 字段 (已签字时)
  */
+// Attachment access has the same identity and record scope as the confirmation page.
+router.get('/:sessionId/attachments/:recordId/:fieldId/:fileToken', async (req, res) => {
+  try {
+    const { sessionId, recordId, fieldId, fileToken } = req.params;
+    const row = activeSession(sessionId);
+    const signerId = typeof req.query.signerId === 'string' ? req.query.signerId : undefined;
+    requireSigner(req, row, signerId);
+    const records = getSignRecordsBySession(sessionId);
+    const mine = records.filter(r => !signerId || r.signer_id === signerId);
+    const contentIds = JSON.parse(row.content_record_ids || '[]') as string[];
+    if (!mine.length || !(mine.some(r => r.record_id === recordId) || contentIds.includes(recordId))) throw new Error('记录不属于当前签字人');
+    const field = (JSON.parse(row.fields_config) as FieldConfig[]).find(f => f.id === fieldId && f.selected && f.type === 17);
+    if (!field) throw new Error('附件字段未显示');
+    const token = await getTenantAccessToken();
+    const data = await getRecord(token, row.app_token, row.table_id, recordId);
+    const value = data[field.name] ?? data[field.id];
+    const file = Array.isArray(value) ? value.find(v => v && typeof v === 'object' && v.file_token === fileToken) : undefined;
+    if (!file) throw new Error('附件不存在');
+    const bytes = await downloadRecordAttachment(token, row.table_id, recordId, fieldId, fileToken);
+    // Only raster images render inline. Other attachments download rather than execute.
+    const filename = typeof file.name === 'string' ? file.name : '附件';
+    const extension = filename.split('.').pop()?.toLowerCase() || '';
+    const mimeTypes: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', avif: 'image/avif' };
+    const contentType = mimeTypes[extension] || (/^image\/(png|jpeg|gif|webp|bmp|avif)$/.test(file.type || '') ? file.type : 'application/octet-stream');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', contentType);
+    if (contentType === 'application/octet-stream') res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
+    res.send(bytes);
+  } catch { res.status(403).json({ code: 1, message: '附件暂时无法加载，请确认登录状态及表格权限', data: null }); }
+});
+
 router.get(
   '/:sessionId/records/:recordId',
   async (req: Request, res: Response) => {

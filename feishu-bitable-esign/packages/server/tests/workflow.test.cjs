@@ -26,6 +26,7 @@ const hiddenEntryFields = new Set();
 const createdEntryFields = [];
 let failFieldCreation = false, fieldCreationRace = false;
 let loginMobile = '+8613900000002';
+const attachmentDownloads = [];
 const extraFields = [{ field_name: '姓名', field_id: 'name', type: 3 }, { field_name: '手机号码', field_id: 'phone', type: 1 }, { field_name: '签字人2', field_id: 'name2', type: 1 }, { field_name: '手机号2', field_id: 'phone2', type: 13 },
   { field_name: '签字二维码', field_id: 'qr', type: 17 }, { field_name: '在线签字', field_id: 'link', type: 15 }, { field_name: '签字链接文本', field_id: 'link-text', type: 1 }];
 const tableFields = [{ nameField: '姓名', phoneField: '手机号码' }, { nameField: '签字人2', phoneField: '手机号2' }];
@@ -33,6 +34,15 @@ const writtenRecords = new Map();
 global.fetch = async (url, options = {}) => {
   if (String(url).startsWith('http://127.0.0.1:')) return realFetch(url, options);
   const value = String(url);
+  if (value.includes('/drive/v1/medias/') && value.includes('/download')) {
+    const parsed = new URL(value);
+    assert.equal(parsed.origin, 'https://open.feishu.cn');
+    assert.equal(options.headers.Authorization, 'Bearer token');
+    attachmentDownloads.push({ path: parsed.pathname, extra: JSON.parse(parsed.searchParams.get('extra')) });
+    if (parsed.pathname.includes('failed-image')) return new Response('no permission', { status: 403 });
+    if (parsed.pathname.includes('oversized-image')) return new Response('oversized', { headers: { 'content-length': String(21 * 1024 * 1024) } });
+    return new Response(Buffer.from(png.split(',')[1], 'base64'), { headers: { 'content-type': 'image/png' } });
+  }
   if (value === 'https://dysmsapi.aliyuncs.com/') {
     const params = Object.fromEntries(new URLSearchParams(options.body));
     assert.equal(params.Action, 'SendSms'); assert.equal(params.TemplateCode, 'SMS_TEST');
@@ -1311,12 +1321,12 @@ test('plain single signs and writes back without SMS while verified sessions sti
   } finally { process.env.SMS_VERIFICATION_ENABLED = 'false'; }
 });
 
-test('batch sequential: shared business rows, blank identities, phone-only SMS, scoped writeback and ordering', async () => {
+test('batch sequential: incomplete identities remain shared business rows, phone-only SMS, scoped writeback and ordering', async () => {
   enableTestSms();
   try {
     const ids = ['batch-content-1', 'batch-content-2', 'batch-person-1', 'batch-person-2'];
-    writtenRecords.set(ids[0], { 姓名: '', 手机号码: '', 用途: '货款' });
-    writtenRecords.set(ids[1], { 用途: '报销' });
+    writtenRecords.set(ids[0], { 姓名: '业务经办人（不参与签字）', 手机号码: '', 用途: '货款' });
+    writtenRecords.set(ids[1], { 手机号码: '13900000003', 用途: '报销' });
     writtenRecords.set(ids[2], { 姓名: '张客户', 手机号码: '13900000001' });
     writtenRecords.set(ids[3], { 姓名: '李客户', 手机号码: '13900000002' });
     const config = { ...rowsConfig(ids), identityMode: 'hybrid', signMode: 'sequential', batchConfirm: true,
@@ -1368,13 +1378,66 @@ test('batch sequential: shared business rows, blank identities, phone-only SMS, 
     assert.equal(status.data.signedCount, 2);
     assert.equal((await api('/api/sessions/participants', { ...config, batchConfirm: false })).code, 1);
     writtenRecords.set(ids[0], { 姓名: '缺少手机号' });
-    assert.notEqual((await api('/api/sessions/participants', config)).code, 0);
+    assert.equal((await api('/api/sessions/participants', config)).code, 0);
     writtenRecords.set(ids[0], { 手机号码: '13900000003' });
+    assert.equal((await api('/api/sessions/participants', config)).code, 0);
+    writtenRecords.set(ids[0], { 姓名: '手机号格式错误', 手机号码: '123' });
     assert.notEqual((await api('/api/sessions/participants', config)).code, 0);
     writtenRecords.set(ids[0], {}); writtenRecords.set(ids[2], {}); writtenRecords.set(ids[3], {});
     assert.notEqual((await api('/api/sessions/participants', config)).code, 0);
     assert.notEqual((await api('/api/sessions', { ...config, signMode: 'multi' })).code, 0);
   } finally { process.env.SMS_VERIFICATION_ENABLED = 'false'; }
+});
+
+test('batch attachment display retains columns and limits downloads to authorized visible record fields', async () => {
+  const ids = ['preview-content', 'preview-signer-1', 'preview-signer-2'];
+  const image = token => [{ name: 'existing-signature.png', type: 'image/png', file_token: token }];
+  writtenRecords.set(ids[0], { 用途: '保留业务内容', 签名图片: image('content-image'), 签字状态: '原始状态', 业务附件: image('invoice-image'), 隐藏附件: image('hidden-image') });
+  writtenRecords.set(ids[1], { 姓名: '签字人甲', 手机号码: '13900000001', 签名图片: image('own-image') });
+  writtenRecords.set(ids[2], { 姓名: '签字人乙', 手机号码: '13900000002', 签名图片: image('other-image') });
+  const config = { ...rowsConfig(ids), identityMode: 'hybrid', signMode: 'sequential', batchConfirm: true,
+    fields: [{ id: 'purpose', name: '用途', type: 1, selected: true, order: 0 },
+      { id: 'signature', name: '签名图片', type: 17, selected: true, order: 1 },
+      { id: 'status', name: '签字状态', type: 1, selected: true, order: 2 },
+      { id: 'invoice', name: '业务附件', type: 17, selected: true, order: 3 },
+      { id: 'hidden', name: '隐藏附件', type: 17, selected: false, order: 4 }] };
+  const created = await api('/api/sessions', config);
+  assert.equal(created.code, 0, created.message);
+  const sid = created.data.sessionId;
+  const row = db.prepare('SELECT * FROM sessions WHERE id=?').get(sid);
+  const signers = JSON.parse(row.signers);
+  const { issueIdentityToken } = require('../dist/packages/server/src/services/auth');
+  const token = issueIdentityToken(row, [signers[0].id]);
+  const otherToken = issueIdentityToken(row, [signers[1].id]);
+  const detail = await api(`/api/sessions/${sid}/records/${ids[1]}?signerId=${signers[0].id}`, undefined, token);
+  assert.deepEqual(detail.data.fields, config.fields, 'keep original selected fields, order and types');
+  assert.deepEqual(detail.data.batchRecords[0].recordData.signature, image('content-image'));
+  assert.equal(detail.data.batchRecords[0].recordData.status, '原始状态');
+  const download = async (recordId, fieldId, fileToken, auth = token, signerId = signers[0].id) => {
+    await ready;
+    return fetch(`http://127.0.0.1:${server.address().port}/api/sessions/${sid}/attachments/${recordId}/${fieldId}/${fileToken}?signerId=${signerId}`, { headers: auth ? { Authorization: `Bearer ${auth}` } : {} });
+  };
+  let response = await download(ids[0], 'signature', 'content-image');
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'image/png');
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), Buffer.from(png.split(',')[1], 'base64'));
+  assert.deepEqual(attachmentDownloads.at(-1).extra, { bitablePerm: { tableId: 'table', attachments: { signature: { [ids[0]]: ['content-image'] } } } });
+  assert.equal((await download(ids[1], 'signature', 'own-image')).status, 200);
+  assert.equal((await download(ids[0], 'invoice', 'invoice-image', otherToken, signers[1].id)).status, 200, 'waiting signer may preview shared content');
+  const before = attachmentDownloads.length;
+  for (const args of [[ids[0], 'signature', 'content-image', ''], [ids[2], 'signature', 'other-image'],
+    [ids[0], 'hidden', 'hidden-image'], [ids[0], 'purpose', 'content-image'], [ids[0], 'signature', 'arbitrary-token'],
+    [ids[0], 'signature', 'content-image', token, signers[1].id], ['unselected', 'signature', 'content-image']]) {
+    assert.equal((await download(...args)).status, 403);
+  }
+  assert.equal(attachmentDownloads.length, before, 'reject unauthorized downloads before contacting storage');
+  for (const file of ['failed-image', 'oversized-image']) {
+    writtenRecords.set(ids[0], { 签名图片: image(file) });
+    response = await download(ids[0], 'signature', file);
+    assert.equal(response.status, 403);
+    assert.equal((await response.json()).message, '附件暂时无法加载，请确认登录状态及表格权限');
+  }
 });
 
 test('SMS: shared sequential entrance still enforces previous signer after SMS verification',async()=>{

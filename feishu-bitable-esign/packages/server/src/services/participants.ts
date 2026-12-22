@@ -50,7 +50,7 @@ export function resolveManualParticipants(input: unknown, single: boolean, verif
 }
 
 /** 每行独立签字，由服务器核实身份及记录归属。 */
-export async function resolveRowParticipants(appToken: string, tableId: string, recordIds: string[], pair: SignerFieldPair, preserveRowOrder = false, skipEmpty = false): Promise<Signer[]> {
+export async function resolveRowParticipants(appToken: string, tableId: string, recordIds: string[], pair: SignerFieldPair, preserveRowOrder = false, skipIncomplete = false): Promise<Signer[]> {
   if (!appToken || !tableId || !Array.isArray(recordIds) || !recordIds.length || recordIds.length > 1000 || recordIds.some(id => typeof id !== 'string' || !id)) throw new Error('逐行会签支持1至1000条记录');
   if (!pair || typeof pair.nameField !== 'string' || typeof pair.phoneField !== 'string' || pair.nameField === pair.phoneField) throw new Error('请选择独立的姓名列和手机号列');
   const token = await getTenantAccessToken();
@@ -63,9 +63,12 @@ export async function resolveRowParticipants(appToken: string, tableId: string, 
   for (let offset = 0; offset < ids.length; offset += 10) {
     const batch = await Promise.all(ids.slice(offset, offset + 10).map(async (recordId, index) => {
       const data = await getRecord(token, appToken, tableId, recordId);
-      const name = nameCell(data[pair.nameField], nameField.type, `第${offset + index + 1}行「${pair.nameField}」`);
       const phone = normalizePhone(cellText(data[pair.phoneField]));
-      if (skipEmpty && !name && !phone) return null;
+      // Batch content may include business names without a signing phone number.
+      // Only complete identities enter the roster; skipped rows remain shared content.
+      if (skipIncomplete && !phone) return null;
+      const name = nameCell(data[pair.nameField], nameField.type, `第${offset + index + 1}行「${pair.nameField}」`);
+      if (skipIncomplete && !name) return null;
       if (!name || name.length > 100 || !/^1\d{10}$/.test(phone)) throw new Error(`第${offset + index + 1}行请填写姓名和完整11位手机号，修正后重新读取`);
       const id = 'row_' + createHmac('sha256', participantKey).update(JSON.stringify([appToken, tableId, recordId, name, phone])).digest('hex').slice(0, 24);
       return { id, name, phone, recordId };

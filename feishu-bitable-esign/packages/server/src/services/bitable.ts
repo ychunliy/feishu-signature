@@ -66,6 +66,32 @@ export async function getRecord(
   return json.data?.record?.fields ?? {};
 }
 
+/** Download only after the caller has checked the file belongs to a visible record field. */
+export async function downloadRecordAttachment(accessToken: string, tableId: string, recordId: string, fieldId: string, fileToken: string): Promise<Buffer> {
+  const url = new URL(`${DRIVE_BASE_URL}/medias/${encodeURIComponent(fileToken)}/download`);
+  url.searchParams.set('extra', JSON.stringify({ bitablePerm: { tableId, attachments: { [fieldId]: { [recordId]: [fileToken] } } } }));
+  const response = await fetch(url, { headers: { Authorization: `Bearer ${accessToken}` }, signal: AbortSignal.timeout(20000) });
+  if (!response.ok || !response.body) throw new Error('附件暂时无法加载');
+  const maxSize = 20 * 1024 * 1024;
+  if (Number(response.headers.get('content-length')) > maxSize) {
+    await response.body.cancel();
+    throw new Error('附件超过20MB，请在飞书表格中查看');
+  }
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) break;
+      size += part.value.byteLength;
+      if (size > maxSize) throw new Error('附件超过20MB，请在飞书表格中查看');
+      chunks.push(Buffer.from(part.value));
+    }
+  } finally { await reader.cancel().catch(() => undefined); }
+  return Buffer.concat(chunks);
+}
+
 /**
  * 更新记录字段
  * @param accessToken 飞书 access_token
