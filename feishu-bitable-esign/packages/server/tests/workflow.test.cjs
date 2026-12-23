@@ -821,6 +821,108 @@ test('hybrid sequential verification is allowed early but only the correct row u
   assert.deepEqual(firstDetail.allSigners.map(s=>s.name),['张客户']);
 });
 
+test('remembered table identity restores fresh session authorization after signing without another SMS', async () => {
+  enableTestSms();
+  try {
+    await ready;
+    const origin=`http://127.0.0.1:${server.address().port}`;
+    const ids=['remembered-own','remembered-other'];
+    writtenRecords.set(ids[0],{姓名:'记住本人',手机号码:'13900000001',签名图片:[]});
+    writtenRecords.set(ids[1],{姓名:'其他签字人',手机号码:'13900000002',签名图片:[]});
+    const config={...rowsConfig(ids),identityMode:'hybrid'};
+    const created=await api('/api/sessions',config);
+    const sid=created.data.sessionId;
+    assert.equal((await api(`/api/sessions/${sid}/send-code`,{phone:'13900000001'})).code,0);
+    const response=await realFetch(origin+`/api/sessions/${sid}/verify-identity`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone:'13900000001',code:smsMessages.at(-1).code})});
+    const verified=await response.json();
+    assert.equal(verified.code,0);
+    const cookies=response.headers.getSetCookie();
+    const remembered=cookies.find(value=>value.startsWith('esign_table_') && value.includes('Max-Age=2592000'));
+    assert.ok(remembered && remembered.includes('HttpOnly') && remembered.includes('SameSite=Lax') && remembered.includes('Path=/api'));
+    assert.ok(!remembered.includes('13900000001'));
+    const cookie=remembered.split(';')[0];
+    const signer=(await api(`/api/sessions/${sid}/me`,undefined,verified.data.authToken)).data;
+    assert.equal((await api(`/api/sign/${sid}/sign`,{...sign(signer.signerId),recordId:ids[0]},verified.data.authToken)).code,0);
+    db.prepare('UPDATE identity_auth SET expires_at=0 WHERE session_id=?').run(sid);
+    const smsCount=smsMessages.length;
+    const resume=async(id,cookieValue=cookie,extra={})=>{
+      const r=await realFetch(origin+`/api/sessions/${id}/resume-identity`,{method:'POST',headers:{'Content-Type':'application/json',cookie:cookieValue,...extra},body:'{}'});
+      return r.json();
+    };
+    const restored=await resume(sid);
+    assert.equal(restored.code,0);
+    assert.ok(restored.data.authToken && restored.data.authToken!==verified.data.authToken);
+    const me=(await api(`/api/sessions/${sid}/me`,undefined,restored.data.authToken)).data;
+    assert.equal(me.records[0].isSigned,true);
+    assert.deepEqual(me.records.map(r=>r.recordId),[ids[0]]);
+    const next=await api('/api/sessions',config);
+    const nextAuth=await resume(next.data.sessionId);
+    assert.equal(nextAuth.code,0);
+    const nextMe=(await api(`/api/sessions/${next.data.sessionId}/me`,undefined,nextAuth.data.authToken)).data;
+    assert.equal(nextMe.name,'记住本人');
+    assert.equal(nextMe.signerId,JSON.parse(db.prepare('SELECT signers FROM sessions WHERE id=?').get(next.data.sessionId).signers).find(s=>s.name==='记住本人').id,'resolve signer from new session');
+    assert.equal(nextMe.records[0].isSigned,false);
+    assert.equal((await api(`/api/sign/${next.data.sessionId}/sign`,{...sign(nextMe.signerId),recordId:ids[0]},nextAuth.data.authToken)).data.writebackSuccess,true);
+    assert.equal(smsMessages.length,smsCount);
+    const otherId=JSON.parse(db.prepare('SELECT signers FROM sessions WHERE id=?').get(next.data.sessionId).signers).find(s=>s.name==='其他签字人').id;
+    assert.notEqual((await api(`/api/sessions/${next.data.sessionId}/records/${ids[1]}?signerId=${otherId}`,undefined,nextAuth.data.authToken)).code,0);
+    for(const delta of [{tableId:'another-table'},{appToken:'another-base'}]) {
+      const foreign=await api('/api/sessions',{...config,...delta});
+      assert.equal(foreign.code,0,foreign.message);
+      assert.equal((await resume(foreign.data.sessionId)).data,null);
+    }
+    for(const delta of [{姓名:'不同姓名',手机号码:'13900000001'},{姓名:'记住本人',手机号码:'13900000009'}]) {
+      writtenRecords.set(ids[0],delta);
+      const changed=await api('/api/sessions',config);
+      assert.equal(changed.code,0,changed.message);
+      assert.equal((await resume(changed.data.sessionId)).data,null);
+    }
+    assert.equal((await resume(sid,'')).data,null,'fresh browser must verify');
+    assert.equal((await resume(sid,cookie+'tampered')).data,null);
+    assert.notEqual((await resume(sid,cookie,{Origin:'https://other.example'})).code,0);
+    db.prepare('UPDATE sessions SET expires_at=? WHERE id=?').run(new Date(Date.now()-1000).toISOString(),next.data.sessionId);
+    assert.notEqual((await resume(next.data.sessionId)).code,0);
+    const forgotten=await realFetch(origin+`/api/sessions/${sid}/forget-identity`,{method:'POST',headers:{cookie},body:'{}'});
+    assert.equal((await forgotten.json()).code,0);
+    assert.equal((await resume(sid)).data,null,'switching revokes remembered browser credential');
+  } finally { process.env.SMS_VERIFICATION_ENABLED='false'; }
+});
+
+test('remembered identity expires and cannot reuse weaker matching after SMS is enabled', async () => {
+  await ready;
+  const origin=`http://127.0.0.1:${server.address().port}`;
+  writtenRecords.set('remembered-policy',{姓名:'有效期测试',手机号码:'13900000001'});
+  const created=await api('/api/sessions',{...rowsConfig(['remembered-policy']),identityMode:'hybrid'});
+  const sid=created.data.sessionId;
+  const response=await realFetch(origin+`/api/sessions/${sid}/verify-identity`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone:'13900000001'})});
+  assert.equal((await response.json()).code,0);
+  const cookie=response.headers.getSetCookie().find(value=>value.includes('Max-Age=2592000')).split(';')[0];
+  const resume=()=>realFetch(origin+`/api/sessions/${sid}/resume-identity`,{method:'POST',headers:{cookie}}).then(r=>r.json());
+  process.env.SMS_VERIFICATION_ENABLED='true';
+  try { assert.equal((await resume()).data,null); }
+  finally { process.env.SMS_VERIFICATION_ENABLED='false'; }
+  assert.ok((await resume()).data.authToken);
+  const token=cookie.split('=')[1];
+  db.prepare('UPDATE remembered_table_identities SET expires_at=0 WHERE token_hash=?').run(createHash('sha256').update(token).digest('hex'));
+  assert.equal((await resume()).data,null);
+});
+
+test('legacy verified signers can resume own records using the same table cookie', async () => {
+  const created=await api('/api/sessions',manual('single'));
+  const sid=created.data.sessionId;
+  const signer=JSON.parse(db.prepare('SELECT signers FROM sessions WHERE id=?').get(sid).signers)[0];
+  const origin=`http://127.0.0.1:${server.address().port}`;
+  const response=await realFetch(origin+`/api/sessions/${sid}/verify-phone`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({signerId:signer.id,phone:signer.phone})});
+  assert.equal((await response.json()).code,0);
+  const cookie=response.headers.getSetCookie().find(value=>value.includes('Max-Age=2592000')).split(';')[0];
+  const restored=await realFetch(origin+`/api/sessions/${sid}/resume-identity`,{method:'POST',headers:{cookie}}).then(r=>r.json());
+  assert.equal(restored.code,0);
+  const me=await api(`/api/sessions/${sid}/me?signerId=${restored.data.signerId}`,undefined,restored.data.authToken);
+  assert.equal(me.code,0);
+  assert.equal(me.data.name,signer.name);
+  assert.notEqual((await api(`/api/sessions/${sid}/me?signerId=${restored.data.signerId}`)).code,0);
+});
+
 test('hybrid identity includes every matching row and never grants differently named people sharing a phone', async () => {
   const ids=['repeat-a','repeat-b','shared-phone'];
   ids.forEach((id,i)=>writtenRecords.set(id,{姓名:i===2?'其他客户':'同名客户',手机号码:'13900000001',签名图片:[]}));

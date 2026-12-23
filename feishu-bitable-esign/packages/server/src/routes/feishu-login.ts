@@ -5,6 +5,7 @@ import { activeSession } from '../services/identity';
 import { issueIdentityToken, limit, matchIdentity } from '../services/auth';
 import { normalizePhone } from '../services/workflow';
 import { PUBLIC_URL } from '../services/public-url';
+import { rememberTableIdentity, checkRememberedOrigin } from '../services/remembered-identity';
 
 const router = Router();
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -77,6 +78,7 @@ router.get('/callback', async (req, res) => {
 
 router.post('/exchange', (req, res) => {
   try {
+    checkRememberedOrigin(req);
     const row = activeSession(String(req.body.sessionId || ''));
     const browser = browserCookie(req.headers.cookie);
     const code = typeof req.body.code === 'string' ? req.body.code : '';
@@ -84,6 +86,7 @@ router.post('/exchange', (req, res) => {
     if (!feishuLoginEnabled() || !browser || !saved || saved.browser_hash !== hash(browser)) throw new Error('飞书登录已失效，请重新登录或使用姓名和手机号核对');
     db.prepare('DELETE FROM feishu_login_results WHERE code_hash=?').run(hash(code));
     const authToken = issueIdentityToken(row, JSON.parse(saved.signer_ids), 'feishu');
+    rememberTableIdentity(req, res, row, JSON.parse(saved.signer_ids), 'feishu');
     res.clearCookie(cookieName, { path: cookiePath });
     res.json({ code: 0, message: 'success', data: { authToken } });
   } catch (e) { res.json({ code: 1, message: e instanceof Error ? e.message : '登录失败', data: null }); }

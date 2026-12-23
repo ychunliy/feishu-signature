@@ -62,17 +62,23 @@ export async function getAttachment(sessionId: string, recordId: string, fieldId
   return res.blob()
 }
 export function verifyPhone(sessionId: string, signerId: string, phone: string, code?: string): Promise<VerifyPhoneResponse> {
-  return request(`/api/sessions/${sessionId}/verify-phone`, {method:'POST',body:JSON.stringify({signerId,phone,code})})
+  return request(`/api/sessions/${sessionId}/verify-phone`, {method:'POST',credentials:'include',body:JSON.stringify({signerId,phone,code})})
 }
 export function getMyRecords(sessionId: string, signerId: string): Promise<import('@shared/types').SignerRecordItem[]> {
   return request(`/api/sessions/${sessionId}/my-records?signerId=${encodeURIComponent(signerId)}`)
 }
 
 export function verifyIdentity(sessionId: string, phone: string, code?: string): Promise<{authToken:string}> {
-  return request(`/api/sessions/${sessionId}/verify-identity`, {method:'POST',body:JSON.stringify({phone,code})})
+  return request(`/api/sessions/${sessionId}/verify-identity`, {method:'POST',credentials:'include',body:JSON.stringify({phone,code})})
 }
-export function getMe(sessionId: string): Promise<import('@shared/types').VerifiedSigner> {
-  return request(`/api/sessions/${sessionId}/me`)
+export function getMe(sessionId: string, signerId?: string): Promise<import('@shared/types').VerifiedSigner> {
+  return request(`/api/sessions/${sessionId}/me${signerId ? '?signerId=' + encodeURIComponent(signerId) : ''}`)
+}
+export function resumeIdentity(sessionId: string): Promise<{authToken:string;signerId:string} | null> {
+  return request(`/api/sessions/${sessionId}/resume-identity`, {method:'POST',credentials:'include',body:'{}'})
+}
+export function forgetIdentity(sessionId: string): Promise<{forgotten:boolean}> {
+  return request(`/api/sessions/${sessionId}/forget-identity`, {method:'POST',credentials:'include',body:'{}'})
 }
 export function feishuLoginUrl(sessionId: string): string {
   return `${BASE_URL}/api/auth/feishu/start/${encodeURIComponent(sessionId)}`

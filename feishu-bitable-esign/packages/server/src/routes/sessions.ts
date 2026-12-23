@@ -29,6 +29,7 @@ import { ownRecords, mySignerIds, activeSession } from '../services/identity';
 import { feishuLoginEnabled } from './feishu-login';
 import { validateEntryConfig, createEntryJob, writeSignEntries } from '../services/sign-entries';
 import { signatureUrl as makeSignatureUrl } from '../services/signature-url';
+import { rememberTableIdentity, resumeTableIdentity, forgetTableIdentity, checkRememberedOrigin } from '../services/remembered-identity';
 import { resolveParticipants, resolveTableParticipants, resolveManualParticipants, resolveRowParticipants } from '../services/participants';
 import { maskPhone, pendingPredecessor } from '../services/workflow';
 import type { SignMode } from '../../../../shared/types';
@@ -330,6 +331,7 @@ router.post('/:sessionId/send-code', async (req, res) => {
 
 router.post('/:sessionId/verify-phone', (req, res) => {
   try {
+    checkRememberedOrigin(req);
     const row = getSession(req.params.sessionId);
     if (!row || new Date(row.expires_at).getTime() <= Date.now()) throw new Error('会话不存在或已过期');
     if (row.identity_mode === 'hybrid' && row.verify_identity) throw new Error('请使用完整手机号核对');
@@ -340,6 +342,7 @@ router.post('/:sessionId/verify-phone', (req, res) => {
     if (previous) throw new Error(`请等待${previous.name}完成签字`);
     if (row.verify_identity && smsRequired()) consumeSmsCode(row, [signer], req.body.phone, req.body.code);
     const authToken = row.verify_identity ? authorizeSigner(row, signer, req.body.phone, req.ip || 'unknown', smsRequired()) : undefined;
+    if (row.verify_identity) rememberTableIdentity(req, res, row, [signer.id], smsRequired() ? 'sms' : 'match');
     sendSuccess<VerifyPhoneResponse>(res, {
       verified: true, authToken, formName: row.form_name, signMode: row.sign_mode as SignMode,
       signer: { signerId: signer.id, name: signer.name, phone: signer.phone ? maskPhone(signer.phone) : '', records: getSignRecordsBySigner(row.id, signer.id).map(r => ({
@@ -352,19 +355,44 @@ router.post('/:sessionId/verify-phone', (req, res) => {
 /** The public scanner never receives a directory of names or phone numbers. */
 router.post('/:sessionId/verify-identity', (req, res) => {
   try {
+    checkRememberedOrigin(req);
     const row = activeSession(req.params.sessionId);
     if (!row.verify_identity || row.identity_mode !== 'hybrid') throw new Error('此确认单不支持该核对方式');
     limit(`identity:${row.id}:${req.ip}`, 30, 300000);
     const signers = matchIdentity(row, req.body.phone, typeof req.body.name === 'string' ? req.body.name : undefined);
     consumeSmsCode(row, signers, req.body.phone, req.body.code);
     const authToken = issueIdentityToken(row, signers.map(s => s.id), smsRequired() ? 'sms' : 'match');
+    rememberTableIdentity(req, res, row, signers.map(s => s.id), smsRequired() ? 'sms' : 'match');
     sendSuccess(res, { authToken });
   } catch (e) { sendError(res, e instanceof Error ? e.message : '核对失败'); }
+});
+
+router.post('/:sessionId/resume-identity', (req, res) => {
+  try {
+    const row = activeSession(req.params.sessionId);
+    limit(`remembered:${req.ip}`, 60, 300000);
+    sendSuccess(res, resumeTableIdentity(req, row));
+  } catch (e) { sendError(res, e instanceof Error ? e.message : '自动识别失败'); }
+});
+router.post('/:sessionId/forget-identity', (req, res) => {
+  try {
+    const row = activeSession(req.params.sessionId);
+    forgetTableIdentity(req, res, row);
+    sendSuccess(res, { forgotten: true });
+  } catch (e) { sendError(res, e instanceof Error ? e.message : '切换签字人失败'); }
 });
 
 router.get('/:sessionId/me', (req, res) => {
   try {
     const row = activeSession(req.params.sessionId);
+    if (row.identity_mode !== 'hybrid') {
+      const signerId = typeof req.query.signerId === 'string' ? req.query.signerId : '';
+      requireSigner(req, row, signerId);
+      const signer = (JSON.parse(row.signers) as Signer[]).find(s => s.id === signerId);
+      if (!signer) throw new Error('请选择签字人');
+      sendSuccess(res, { signerId, name: signer.name, phone: maskPhone(signer.phone || ''), records: ownRecords(row, [signerId]) });
+      return;
+    }
     const ids = mySignerIds(req, row);
     const signer = (JSON.parse(row.signers) as Signer[]).find(s => s.id === ids[0])!;
     sendSuccess(res, { signerId: signer.id, name: signer.name, phone: maskPhone(signer.phone || ''), records: ownRecords(row, ids) });

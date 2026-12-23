@@ -339,4 +339,11 @@ db.exec(`
 `);
 addColumnIfNotExists('identity_auth', 'auth_method', "TEXT NOT NULL DEFAULT 'match'");
 addColumnIfNotExists('signer_auth', 'auth_method', "TEXT NOT NULL DEFAULT 'match'");
+db.exec(`
+  CREATE TABLE IF NOT EXISTS remembered_table_identities (
+    token_hash TEXT PRIMARY KEY, app_token TEXT NOT NULL, table_id TEXT NOT NULL,
+    phone TEXT NOT NULL, signer_name TEXT NOT NULL, auth_method TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+`);
 export default db;

@@ -102,6 +102,7 @@
             <p class="signer-name">{{ verifiedSigner.name }}</p>
             <p class="signer-phone">{{ maskPhone(verifiedSigner.phone) }}</p>
           </div>
+          <button v-if="sessionInfo?.verifyIdentity" class="identity-switch" @click="handleBackToVerify">切换签字人</button>
         </div>
 
         <!-- 记录列表 -->
@@ -143,7 +144,8 @@
           </svg>
         </button>
         <span class="nav-title">签字确认</span>
-        <div style="width: 40px"></div>
+        <button v-if="sessionInfo?.verifyIdentity" class="nav-btn identity-switch" @click="handleBackToVerify">切换签字人</button>
+        <div v-else style="width: 40px"></div>
       </header>
 
       <main class="content" :class="{ 'has-bottom-bar': !sessionData.isSigned }">
@@ -331,7 +333,9 @@
         </div>
       </div>
 
-      <div v-if="receiptUrl || hasMoreRecords" class="result-actions">
+      <div v-if="receiptUrl || hasMoreRecords || verifiedSigner?.records.length" class="result-actions">
+        <button v-if="verifiedSigner?.records.length" class="action-btn action-ghost" @click="viewCompletedRecords">查看已签内容</button>
+        <button v-if="sessionInfo?.verifyIdentity" class="action-btn action-ghost" @click="handleBackToVerify">切换签字人</button>
         <button v-if="receiptUrl" class="action-btn action-ghost" @click="viewReceipt">
           查看回执
         </button>
@@ -374,7 +378,7 @@
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import SignaturePad from './components/SignaturePad.vue'
 import FieldValue from './components/FieldValue.vue'
-import { sendSmsCode, verifyPhone, verifyIdentity, getMe, feishuLoginUrl, exchangeFeishuLogin, getSessionData, getSessionInfo, submitSignature, setAuthToken, getMyRecords } from './api'
+import { sendSmsCode, verifyPhone, verifyIdentity, resumeIdentity, forgetIdentity, getMe, feishuLoginUrl, exchangeFeishuLogin, getSessionData, getSessionInfo, submitSignature, setAuthToken, getMyRecords } from './api'
 import type { SessionDetail, SessionInfo, VerifiedSigner } from '@shared/types'
 
 // ========== 类型定义 ==========
@@ -492,6 +496,7 @@ const verifiedSigner = ref<VerifiedSigner | null>(null)
 const sessionInfo = ref<SessionInfo | null>(null)
 const submitMessage = ref('')
 const writebackFailed = ref(false)
+const browsingCompleted = ref(false)
 const isPhoneInputValid = computed(() => !!selectedSignerId.value && /^1\d{10}$/.test(phoneInput.value))
 const normalizedPhone = computed(() => phoneInput.value.replace(/[\s()-]/g, '').replace(/^\+?86(?=1\d{10}$)/, ''))
 const isIdentityInputValid = computed(() => /^1\d{10}$/.test(normalizedPhone.value))
@@ -510,8 +515,8 @@ function restoreAuth(): void {
   } catch { /* A fresh verification remains available. */ }
 }
 function startFeishuLogin(): void { window.location.assign(feishuLoginUrl(sessionId.value)) }
-async function enterOwnRecords(): Promise<void> {
-  const me = await getMe(sessionId.value)
+async function enterOwnRecords(signerId?: string): Promise<void> {
+  const me = await getMe(sessionId.value, signerId)
   verifiedSigner.value = me
   currentSignerId.value = me.signerId
   sessionInfo.value = await getSessionInfo(sessionId.value)
@@ -533,6 +538,7 @@ async function handleIdentityVerify(): Promise<void> {
   finally { verifying.value = false }
 }
 function showCompletion(info: SessionInfo): boolean {
+  if (browsingCompleted.value) return false
   if (info.identityMode === 'hybrid' && !info.identityVerified) return false
   if (info.identityMode === 'hybrid' && info.allSigned !== true) return false
   if (!info.signers.length || !info.signers.every(s => s.isSigned === true)) return false
@@ -592,10 +598,21 @@ async function handleVerify(): Promise<void> {
   }
 }
 
-function handleBackToVerify(): void {
+async function handleBackToVerify(): Promise<void> {
+  try { await forgetIdentity(sessionId.value) }
+  catch(e) { showToast(e instanceof Error ? e.message : '切换失败，请重试'); return }
   verifiedSigner.value = null
+  browsingCompleted.value = false
   resetVerification()
+  selectedSignerId.value = ''
+  sessionInfo.value = null
   pageState.value = 'verify'
+  try { sessionInfo.value = await getSessionInfo(sessionId.value) } catch { /* Verification retry remains available. */ }
+}
+
+async function viewCompletedRecords(): Promise<void> {
+  browsingCompleted.value = true
+  await handleBackToRecords()
 }
 
 // ========== 记录选择 ==========
@@ -631,10 +648,20 @@ async function updateLiveProgress(): Promise<void> {
   if (!['form', 'verify', 'records', 'success'].includes(pageState.value)) return
   refreshingProgress = true
   try {
-    const info = await getSessionInfo(sessionId.value)
+    let info = await getSessionInfo(sessionId.value)
     if (submitting.value || verifying.value || !['form', 'verify', 'records', 'success'].includes(pageState.value)) return
     sessionInfo.value = info
-    if (info.identityMode === 'hybrid' && !info.identityVerified && verifiedSigner.value) { handleBackToVerify(); showToast('核对已失效，请重新进入本人记录'); return }
+    if (info.identityMode === 'hybrid' && !info.identityVerified && verifiedSigner.value) {
+      const remembered = await resumeIdentity(sessionId.value)
+      if (remembered) {
+        saveAuth(remembered.authToken)
+        info = await getSessionInfo(sessionId.value)
+        sessionInfo.value = info
+      } else {
+        resetVerification(); browsingCompleted.value = false; pageState.value = 'verify'
+        showToast('核对已失效，请重新进入本人记录'); return
+      }
+    }
     if (info.identityMode === 'hybrid' && verifiedSigner.value) verifiedSigner.value.records = await getMyRecords(sessionId.value, verifiedSigner.value.signerId)
     if (showCompletion(info)) return
     if (pageState.value === 'form' && sessionData.value && currentSignerId.value && info.signMode !== 'single') {
@@ -822,12 +849,26 @@ function formatTime(time: string): string {
 // ========== 初始化 ==========
 async function init(): Promise<void> {
   pageState.value = 'loading'
+  browsingCompleted.value = false
   setAuthToken('')
   parseRoute()
   if (!sessionId.value) { errorMsg.value = '无效的链接'; pageState.value = 'error'; return }
   try {
     restoreAuth()
     sessionInfo.value = await getSessionInfo(sessionId.value)
+    const loginParams = new URLSearchParams(window.location.hash.split('?')[1] || '')
+    if (sessionInfo.value.verifyIdentity && !sessionInfo.value.identityVerified && !loginParams.has('loginCode') && !loginParams.has('loginError')) {
+      // A server-issued cookie remembers this table and browser. It contains no
+      // phone number and is never copied into shared URLs or browser storage.
+      try {
+        const remembered = await resumeIdentity(sessionId.value)
+        if (remembered) {
+          saveAuth(remembered.authToken)
+          await enterOwnRecords(sessionInfo.value.identityMode === 'hybrid' ? undefined : remembered.signerId)
+          return
+        }
+      } catch { /* Expired/blocked cookies fall back to normal verification. */ }
+    }
     if (sessionInfo.value.verifyIdentity && sessionInfo.value.identityMode === 'hybrid') {
       const params = new URLSearchParams(window.location.hash.split('?')[1] || '')
       const code = params.get('loginCode')
@@ -883,6 +924,8 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .sms-row { display:flex; align-items:center; gap:8px; }
+.identity-switch { flex:none; width:auto; white-space:nowrap; border:0; background:transparent; color:#3370ff; font-size:12px; cursor:pointer; padding:8px; }
+.nav-bar .identity-switch { color:#fff; width:auto; min-width:88px; }
 .sms-row .text-input { flex:1; min-width:0; }
 .sms-send { flex:none; white-space:nowrap; padding:12px; }
 .sms-send:disabled { opacity:0.5; cursor:default; }
