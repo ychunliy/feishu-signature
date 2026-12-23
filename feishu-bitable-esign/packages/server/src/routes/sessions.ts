@@ -510,10 +510,21 @@ router.get(
           ? makeSignatureUrl(row, signRecord.signature_path)
           : undefined;
 
-      // 会签模式: 获取该记录的所有签字人状态
+      // 会签保持原记录可见范围；逐级签字另附前序已完成签名，
+      // 仅在当前签字人通过 requireSigner 后返回姓名、图片及时间。
       let allSigners: SignerStatus[] | undefined;
       if (session.sign_mode !== 'single') {
         const allRecords = getSignRecordsByRecord(sessionId, recordId).filter(r => row.identity_mode !== 'hybrid' || !row.verify_identity || getIdentitySignerIds(req, row).includes(r.signer_id || ''));
+        if (session.sign_mode === 'sequential') {
+          const currentIndex = session.signers.findIndex(s => s.id === signRecord.signer_id);
+          const predecessors = new Set(session.signers.slice(0, Math.max(0, currentIndex)).map(s => s.id));
+          for (const previousRecord of getSignRecordsBySession(sessionId)) {
+            if (predecessors.has(previousRecord.signer_id || '') && previousRecord.status === 'signed' && previousRecord.signature_path
+                && !allRecords.some(r => r.signer_id === previousRecord.signer_id)) {
+              allRecords.push(previousRecord);
+            }
+          }
+        }
         allSigners = allRecords.sort((a,b) => session.signers.findIndex(s => s.id === a.signer_id) - session.signers.findIndex(s => s.id === b.signer_id)).map(r => ({
           signerId: r.signer_id || '',
           name: r.signer_name || '',

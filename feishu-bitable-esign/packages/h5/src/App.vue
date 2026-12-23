@@ -208,7 +208,7 @@
         <template v-if="sessionData.allSigners && sessionData.allSigners.length > 1">
           <div class="card signers-status-card">
             <div class="card-title">{{ sessionData.signMode === 'sequential' ? '逐级签字进度' : '会签进度' }}</div>
-            <p class="verify-desc">签字状态自动更新，已完成的签名显示在姓名下方。</p>
+            <p class="verify-desc">{{ sessionData.signMode === 'sequential' ? '前序已签人员的姓名和签名显示在下方，签字进度自动更新。' : '签字状态自动更新，已完成的签名显示在姓名下方。' }}</p>
             <div
               v-for="signer in sessionData.allSigners"
               :key="signer.signerId"

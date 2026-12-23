@@ -1,6 +1,6 @@
 param(
   [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_-]+$')]
-  [string]$ReleaseName = 'esign-update-table-v2'
+  [string]$ReleaseName = 'esign-update-signatures-v3'
 )
 $ErrorActionPreference = 'Stop'
 $taskRoot = Split-Path $PSScriptRoot -Parent
@@ -60,7 +60,7 @@ if ($h5Text -match 'http://(localhost|127\.0\.0\.1):\d+') { throw 'Local develop
 $attachmentRoute = Join-Path $stageRoot 'packages/server/dist/packages/server/src/routes/sessions.js'
 if (-not ([System.IO.File]::ReadAllText($attachmentRoute)).Contains('/:sessionId/attachments/:recordId/:fieldId/:fileToken')) { throw 'Missing attachment route in backend build.' }
 $taskCommit = (& git -C $taskRoot rev-parse HEAD).Trim()
-[System.IO.File]::WriteAllText((Join-Path $stageRoot 'RELEASE.txt'), "Release: $ReleaseName`nAPI compatibility version: batch-sequential-v1`nBase commit: $taskCommit`nIncludes batch table display, authenticated attachment viewing, and release preparation changes from the working tree. Multi-signing retains its original required-field rules.`nBackend integration tests: 56 passed (mock SMS and Feishu). Production URLs used for all frontend builds.`nNo environment files, credentials, databases, uploads, or dependencies included.`nFollow deploy/UPDATE-BATCH.md. Run bash deploy/apply-update.sh in the extracted update directory.`n", $utf8)
+[System.IO.File]::WriteAllText((Join-Path $stageRoot 'RELEASE.txt'), "Release: $ReleaseName`nAPI compatibility version: batch-sequential-v1`nBase commit: $taskCommit`nIncludes sequential predecessor names and completed signatures, batch table display, authenticated attachment viewing, and release preparation changes from the working tree. Multi-signing retains its original required-field rules.`nBackend integration tests: 56 passed (mock SMS and Feishu). Production URLs used for all frontend builds.`nNo environment files, credentials, databases, uploads, or dependencies included.`nFollow deploy/UPDATE-BATCH.md. Run bash deploy/apply-update.sh in the extracted update directory.`n", $utf8)
 
 $manifest = Get-ChildItem -LiteralPath $stageRoot -Recurse -File | Sort-Object FullName | ForEach-Object {
   $relative = $_.FullName.Substring($stageRoot.Length + 1).Replace('\', '/')

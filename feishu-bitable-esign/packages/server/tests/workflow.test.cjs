@@ -801,8 +801,24 @@ test('hybrid sequential verification is allowed early but only the correct row u
   assert.equal((await api(`/api/sign/${id}/sign`,{...sign(firstMe.signerId),recordId:ids[0]},first)).code,0);
   me=(await api(`/api/sessions/${id}/me`,undefined,second)).data;
   assert.equal(me.records[0].canSign,true);
+  const unlocked=(await api(`/api/sessions/${id}/records/${ids[1]}?signerId=${me.signerId}`,undefined,second)).data;
+  assert.deepEqual(unlocked.allSigners.map(s=>s.name),['张客户','李客户']);
+  assert.ok(unlocked.allSigners[0].isSigned && unlocked.allSigners[0].signatureUrl && unlocked.allSigners[0].signedAt);
+  assert.ok(!JSON.stringify(unlocked.allSigners).includes('13900000001'));
+  assert.ok(!JSON.stringify(unlocked.allSigners).includes('王客户'));
+  assert.notEqual((await api(`/api/sessions/${id}/records/${ids[0]}?signerId=${firstMe.signerId}`,undefined,second)).code,0);
+  assert.notEqual((await api(`/api/sessions/${id}/records/${ids[1]}?signerId=${me.signerId}`)).code,0);
+  const predecessorImage=new URL(unlocked.allSigners[0].signatureUrl);
+  assert.equal((await realFetch(`http://127.0.0.1:${server.address().port}`+predecessorImage.pathname+predecessorImage.search)).status,200);
   assert.equal((await api(`/api/sign/${id}/sign`,payload,second)).code,0);
   assert.notEqual((await api(`/api/sign/${id}/sign`,payload,second)).code,0);
+  const third=await login('王客户','13900000003');
+  const thirdMe=(await api(`/api/sessions/${id}/me`,undefined,third)).data;
+  const thirdDetail=(await api(`/api/sessions/${id}/records/${ids[2]}?signerId=${thirdMe.signerId}`,undefined,third)).data;
+  assert.deepEqual(thirdDetail.allSigners.map(s=>s.name),['张客户','李客户','王客户']);
+  assert.ok(thirdDetail.allSigners.slice(0,2).every(s=>s.isSigned && s.signatureUrl));
+  const firstDetail=(await api(`/api/sessions/${id}/records/${ids[0]}?signerId=${firstMe.signerId}`,undefined,first)).data;
+  assert.deepEqual(firstDetail.allSigners.map(s=>s.name),['张客户']);
 });
 
 test('hybrid identity includes every matching row and never grants differently named people sharing a phone', async () => {
@@ -1360,6 +1376,7 @@ test('batch sequential: incomplete identities remain shared business rows, phone
       assert.deepEqual(detail.data.batchRecords.map(r => r.recordData.purpose), ['货款', '报销']);
       assert.equal(detail.data.fields.some(f => f.id === 'phone'), false);
       assert.equal(detail.data.canSign, i === 0);
+      assert.deepEqual(detail.data.allSigners.map(s => s.name), [signers[i].name], 'unsigned predecessors stay hidden');
       const progress = await api(`/api/sessions/${sid}/records/${ids[i + 2]}?signerId=${signers[i].id}&progressOnly=1`, undefined, tokens[i]);
       assert.equal(progress.code, 0);
       assert.equal(progress.data.batchRecords, undefined, 'polling does not reread the whole batch');
@@ -1370,6 +1387,14 @@ test('batch sequential: incomplete identities remain shared business rows, phone
     assert.equal((await submit(0)).data.writebackSuccess, true);
     assert.equal(writtenRecords.get(ids[2]).签字状态, '已签');
     assert.ok(!writtenRecords.get(ids[3]).签字状态);
+    const secondProgress = await api(`/api/sessions/${sid}/records/${ids[3]}?signerId=${signers[1].id}&progressOnly=1`, undefined, tokens[1]);
+    assert.equal(secondProgress.code, 0);
+    assert.equal(secondProgress.data.canSign, true);
+    assert.deepEqual(secondProgress.data.allSigners.map(s => s.name), ['张客户', '李客户']);
+    assert.ok(secondProgress.data.allSigners[0].isSigned && secondProgress.data.allSigners[0].signatureUrl && secondProgress.data.allSigners[0].signedAt);
+    assert.equal(secondProgress.data.batchRecords, undefined);
+    const firstProgress = await api(`/api/sessions/${sid}/records/${ids[2]}?signerId=${signers[0].id}`, undefined, tokens[0]);
+    assert.deepEqual(firstProgress.data.allSigners.map(s => s.name), ['张客户']);
     assert.notEqual((await api(`/api/sign/${sid}/sign`, { ...sign(signers[0].id), recordId: ids[0] }, tokens[0])).code, 0);
     assert.equal((await submit(1)).data.writebackSuccess, true);
     assert.equal(writtenRecords.get(ids[3]).签字状态, '已签');
