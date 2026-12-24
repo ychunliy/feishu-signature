@@ -1,6 +1,8 @@
 # 同表免重复验证线上更新
 
-更新包：`esign-update-remember-v4.zip`，接口兼容版本仍为 `batch-sequential-v1`。
+更新包：`esign-update-remember-v5.zip`，接口兼容版本仍为 `batch-sequential-v1`。
+
+v5 修复不带 www 的签字页面调用带 www 的身份接口时，来源检查及浏览器跨域规则导致无法恢复身份的问题。旧签字链接保留，页面自动跳转到配置的正式域名，并保留确认单编号、查询参数及飞书登录参数。需在正式域名验证一次以保存身份，之后用同一浏览器重新打开原链接测试免验证。无需修改短信配置，也无需重新发布飞书插件。
 
 首次身份核对成功后，在同一设备、同一浏览器保留30天，支持同一多维表的新确认单自动识别本人。服务端重新匹配当前确认单的姓名和手机号，只开放本人记录；换表、换浏览器、清除浏览器数据、记录到期或身份不匹配时重新核对。首次仅手机号匹配的记录在服务器开启短信后不能免短信。无痕浏览关闭后、浏览器禁止保存Cookie时不保证保留。签字完成页可点击「查看已签内容」，也可「切换签字人」清除此浏览器对该表的记忆。本功能保留已验证的设备身份，不会自动完成签字。
 
@@ -11,12 +13,12 @@
 ## 宝塔操作
 
 1. 宝塔左侧「文件」，进入 `/www/wwwroot/`。
-2. 上传本次更新包，解压到独立文件夹 `/www/wwwroot/feishu-signature/esign-update-remember-v4`。
+2. 上传本次更新包，解压到独立文件夹 `/www/wwwroot/feishu-signature/esign-update-remember-v5`。
 3. 打开后应直接看到 `deploy`、`packages`、`SHA256SUMS.txt`。不要直接解压覆盖正在运行的项目。
 4. 选择无人签字的时间，在宝塔「终端」运行：
 
 ```bash
-cd /www/wwwroot/feishu-signature/esign-update-remember-v4
+cd /www/wwwroot/feishu-signature/esign-update-remember-v5
 bash deploy/apply-update.sh
 ```
 

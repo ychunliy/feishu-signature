@@ -1,6 +1,6 @@
 param(
   [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_-]+$')]
-  [string]$ReleaseName = 'esign-update-remember-v4'
+  [string]$ReleaseName = 'esign-update-remember-v5'
 )
 $ErrorActionPreference = 'Stop'
 $taskRoot = Split-Path $PSScriptRoot -Parent
@@ -20,6 +20,7 @@ foreach ($part in @('server', 'h5', 'widget')) {
   }
 }
 Copy-Item -LiteralPath (Join-Path $sourceRoot 'packages/server/tests') -Destination (Join-Path $stageRoot 'packages/server') -Recurse
+Copy-Item -LiteralPath (Join-Path $sourceRoot 'packages/h5/tests') -Destination (Join-Path $stageRoot 'packages/h5') -Recurse
 foreach ($item in @('shared', 'docs', 'package.json', 'package-lock.json')) {
   Copy-Item -LiteralPath (Join-Path $sourceRoot $item) -Destination $stageRoot -Recurse
 }
@@ -61,6 +62,7 @@ $attachmentRoute = Join-Path $stageRoot 'packages/server/dist/packages/server/sr
 if (-not ([System.IO.File]::ReadAllText($attachmentRoute)).Contains('/:sessionId/attachments/:recordId/:fieldId/:fileToken')) { throw 'Missing attachment route in backend build.' }
 $rememberedService = Join-Path $stageRoot 'packages/server/dist/packages/server/src/services/remembered-identity.js'
 if (-not (Test-Path -LiteralPath $rememberedService) -or -not $h5Text.Contains('/resume-identity') -or -not $h5Text.Contains('/forget-identity')) { throw 'Missing remembered identity build.' }
+if (-not $h5Text.Contains('location.replace')) { throw 'Missing canonical signing URL redirect.' }
 $taskCommit = (& git -C $taskRoot rev-parse HEAD).Trim()
 [System.IO.File]::WriteAllText((Join-Path $stageRoot 'RELEASE.txt'), "Release: $ReleaseName`nAPI compatibility version: batch-sequential-v1`nBase commit: $taskCommit`nIncludes 30-day same-browser same-table remembered identity, completed-content viewing, identity switching, sequential predecessor signatures, batch tables, and authenticated attachments. Multi-signing keeps original record scope.`nBackend integration tests: 59 passed (mock SMS and Feishu). Production URLs used for all frontend builds.`nNo environment files, credentials, databases, uploads, or dependencies included.`nFollow deploy/UPDATE-BATCH.md. Run bash deploy/apply-update.sh in the extracted update directory.`n", $utf8)
 
